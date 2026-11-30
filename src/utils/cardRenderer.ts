@@ -60,6 +60,7 @@ export interface TextLayer {
   overflowMode?: 'shrink' | 'wrap';
   wrapLineHeight?: number;
   wrapLine2OffsetX?: number;
+  wrapLine2MaxWidthPercent?: number;
 }
 
 export interface Font {
@@ -373,7 +374,11 @@ export function computeLayerTextLayout(
     return { effectiveFontSize: baseFontSize, lines: [displayText], maxWidthPx: 0 };
   }
 
-  const maxWidthPx = Math.max(20, (maxPct / 100) * canvasWidth);
+  const line1MaxWidthPx = Math.max(20, (maxPct / 100) * canvasWidth);
+  const line2MaxPct = Number(layer.wrapLine2MaxWidthPercent || 0) > 0
+    ? Number(layer.wrapLine2MaxWidthPercent)
+    : maxPct;
+  const line2MaxWidthPx = Math.max(20, (line2MaxPct / 100) * canvasWidth);
   const fontFamily = layer.fontFamily || "sans-serif";
   const minFontSize = Math.max(10, baseFontSize * 0.35);
 
@@ -396,12 +401,12 @@ export function computeLayerTextLayout(
     ctx.font = buildCanvasFontSpec(baseFontSize, fontFamily, layer.isBold, layer.isItalic, true, fallbackAlias);
     const fullWidth = ctx.measureText(displayText).width + measureSuffixWidth(1);
 
-    if (fullWidth <= maxWidthPx) {
+    if (fullWidth <= line1MaxWidthPx && !/[\r\n]/.test(displayText)) {
       ctx.font = prevFont;
-      return { effectiveFontSize: baseFontSize, lines: [displayText], maxWidthPx };
+      return { effectiveFontSize: baseFontSize, lines: [displayText], maxWidthPx: line1MaxWidthPx };
     }
 
-    // Wrap text greedily at natural word/comma boundaries
+    // Wrap text greedily at natural word boundaries using Line 1 width for index 0 and Line 2+ width for index >= 1
     const rawLines = displayText.split(/\r?\n/);
     const wrapped: string[] = [];
 
@@ -416,9 +421,10 @@ export function computeLayerTextLayout(
       for (let wIdx = 0; wIdx < words.length; wIdx++) {
         const word = words[wIdx];
         const candidate = current ? `${current} ${word}` : word;
+        const activeLineMaxPx = wrapped.length === 0 ? line1MaxWidthPx : line2MaxWidthPx;
         const isPotentiallyLast = rIdx === rawLines.length - 1 && wIdx === words.length - 1;
         const candidateW = ctx.measureText(candidate).width + (isPotentiallyLast ? measureSuffixWidth(1) : 0);
-        if (current && candidateW > maxWidthPx) {
+        if (current && candidateW > activeLineMaxPx) {
           wrapped.push(current);
           current = word;
         } else {
@@ -430,22 +436,27 @@ export function computeLayerTextLayout(
 
     const lines = wrapped.length > 0 ? wrapped : [displayText];
 
-    // If any single line (e.g. long unbreakable token or last line + suffix) still exceeds maxWidthPx, shrink gently
-    let widest = 0;
+    // If any single line (e.g. long unbreakable token or last line + suffix) exceeds its own line max width, shrink gently
+    let minShrinkRatio = 1;
     for (let i = 0; i < lines.length; i++) {
+      const lineLimitPx = i === 0 ? line1MaxWidthPx : line2MaxWidthPx;
       const w = ctx.measureText(lines[i]).width + (i === lines.length - 1 ? measureSuffixWidth(1) : 0);
-      if (w > widest) widest = w;
+      if (w > lineLimitPx && w > 0) {
+        const ratio = lineLimitPx / w;
+        if (ratio < minShrinkRatio) minShrinkRatio = ratio;
+      }
     }
     ctx.font = prevFont;
 
-    const effectiveFontSize = widest > maxWidthPx && widest > 0
-      ? Math.max(minFontSize, baseFontSize * (maxWidthPx / widest))
+    const effectiveFontSize = minShrinkRatio < 1
+      ? Math.max(minFontSize, baseFontSize * minShrinkRatio)
       : baseFontSize;
 
-    return { effectiveFontSize, lines, maxWidthPx };
+    return { effectiveFontSize, lines, maxWidthPx: line1MaxWidthPx };
   }
 
   // Default: 'shrink' mode — keep on single line and scale down font size to fit maxWidthPx
+  const maxWidthPx = line1MaxWidthPx;
   const prevFont = ctx.font;
   ctx.font = buildCanvasFontSpec(baseFontSize, fontFamily, layer.isBold, layer.isItalic, true, fallbackAlias);
   const totalWidth = ctx.measureText(displayText).width + measureSuffixWidth(1);

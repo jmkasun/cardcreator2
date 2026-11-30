@@ -224,6 +224,7 @@ interface TextLayer {
   overflowMode?: 'shrink' | 'wrap';
   wrapLineHeight?: number;
   wrapLine2OffsetX?: number;
+  wrapLine2MaxWidthPercent?: number;
 }
 
 export interface SuffixLineConfig {
@@ -3034,22 +3035,56 @@ export default function App() {
       const drawMaxWidthGuide = (lineCount = 1, lineGapPx = layer.fontSize * 1.35, effectiveFs = layer.fontSize) => {
         const maxPct = Number(layer.maxWidthPercent || 0);
         if (maxPct <= 0 || selectedLayerId !== layer.id || isProjectLocked || isPreviewMode || forExport) return;
-        const boxW = Math.max(20, (maxPct / 100) * canvas.width);
         const align = layer.textAlign || "center";
-        let boxX = x - boxW / 2;
-        if (align === 'left') boxX = x;
-        else if (align === 'right') boxX = x - boxW;
+        const getAlignedBoxX = (anchorX: number, w: number) => {
+          if (align === 'left') return anchorX;
+          if (align === 'right') return anchorX - w;
+          return anchorX - w / 2;
+        };
+
+        const boxW = Math.max(20, (maxPct / 100) * canvas.width);
+        const boxX = getAlignedBoxX(x, boxW);
         const singleH = Math.max(24, effectiveFs * 1.25);
         const boxY = y - singleH / 2;
-        const totalH = singleH + Math.max(0, lineCount - 1) * lineGapPx;
+
+        const isWrapMode = layer.overflowMode === 'wrap';
+        const line2MaxPct = Number(layer.wrapLine2MaxWidthPercent || 0) > 0
+          ? Number(layer.wrapLine2MaxWidthPercent)
+          : maxPct;
+        const line2OffsetPx = ((layer.wrapLine2OffsetX || 0) / 100) * canvas.width;
+        const hasDistinctLine2Guide = isWrapMode && (
+          lineCount > 1 ||
+          line2MaxPct !== maxPct ||
+          line2OffsetPx !== 0
+        );
 
         ctx.save();
-        ctx.globalAlpha = 0.85;
         ctx.shadowBlur = 0;
-        ctx.strokeStyle = '#06b6d4';
         ctx.lineWidth = Math.max(1.5, 2 * (canvas.width / 1000));
         ctx.setLineDash([Math.max(5, 8 * (canvas.width / 1000)), Math.max(4, 6 * (canvas.width / 1000))]);
-        ctx.strokeRect(boxX, boxY, boxW, totalH);
+
+        if (!hasDistinctLine2Guide) {
+          const totalH = singleH + Math.max(0, lineCount - 1) * lineGapPx;
+          ctx.globalAlpha = 0.85;
+          ctx.strokeStyle = '#06b6d4';
+          ctx.strokeRect(boxX, boxY, boxW, totalH);
+        } else {
+          // Line 1 guide box
+          ctx.globalAlpha = 0.85;
+          ctx.strokeStyle = '#06b6d4';
+          ctx.strokeRect(boxX, boxY, boxW, singleH);
+
+          // Line 2+ guide box
+          const box2W = Math.max(20, (line2MaxPct / 100) * canvas.width);
+          const box2X = getAlignedBoxX(x + line2OffsetPx, box2W);
+          const box2Y = boxY + lineGapPx;
+          const box2H = lineCount > 1
+            ? singleH + Math.max(0, lineCount - 2) * lineGapPx
+            : singleH;
+          ctx.globalAlpha = lineCount > 1 ? 0.85 : 0.45;
+          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeRect(box2X, box2Y, box2W, box2H);
+        }
         ctx.restore();
       };
 
@@ -8589,7 +8624,9 @@ export default function App() {
 
                         <div>
                           <div className="flex items-center justify-between mb-1">
-                            <label className="text-[11px] text-slate-400">Max Width</label>
+                            <label className="text-[11px] text-slate-400">
+                              {selectedLayer.overflowMode === 'wrap' ? 'Line 1 Max Width' : 'Max Width'}
+                            </label>
                             <span className="text-[10px] font-mono text-cyan-300">{selectedLayer.maxWidthPercent}%</span>
                           </div>
                           <input
@@ -8635,6 +8672,30 @@ export default function App() {
                                 step="0.5"
                                 value={selectedLayer.wrapLine2OffsetX ?? 0}
                                 onChange={(e) => updateLayer(selectedLayer.id, { wrapLine2OffsetX: parseFloat(e.target.value) })}
+                                className="w-full accent-cyan-500"
+                              />
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="text-[11px] text-slate-400">Line 2+ Max Width</label>
+                                <span className="text-[10px] font-mono text-cyan-300">
+                                  {(selectedLayer.wrapLine2MaxWidthPercent && selectedLayer.wrapLine2MaxWidthPercent > 0)
+                                    ? selectedLayer.wrapLine2MaxWidthPercent
+                                    : (selectedLayer.maxWidthPercent || 60)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min="15"
+                                max="95"
+                                step="1"
+                                value={
+                                  (selectedLayer.wrapLine2MaxWidthPercent && selectedLayer.wrapLine2MaxWidthPercent > 0)
+                                    ? selectedLayer.wrapLine2MaxWidthPercent
+                                    : (selectedLayer.maxWidthPercent || 60)
+                                }
+                                onChange={(e) => updateLayer(selectedLayer.id, { wrapLine2MaxWidthPercent: parseInt(e.target.value, 10) })}
                                 className="w-full accent-cyan-500"
                               />
                             </div>

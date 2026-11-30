@@ -936,8 +936,11 @@ export function ProjectDataListModal({
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(() => {
     try {
-      const saved = Number(localStorage.getItem("project_data_list_page_size"));
-      if ([10, 25, 50, 100, 0].includes(saved)) return saved;
+      const raw = localStorage.getItem("project_data_list_page_size_v2");
+      if (raw !== null && raw.trim() !== "") {
+        const saved = Number(raw);
+        if ([10, 25, 50, 100].includes(saved)) return saved;
+      }
     } catch {
       // ignore localStorage read errors
     }
@@ -2620,7 +2623,11 @@ export function ProjectDataListModal({
   const handlePageSizeChange = (nextSize: number) => {
     setPageSize(nextSize);
     try {
-      localStorage.setItem("project_data_list_page_size", String(nextSize));
+      if ([10, 25, 50, 100].includes(nextSize)) {
+        localStorage.setItem("project_data_list_page_size_v2", String(nextSize));
+      } else {
+        localStorage.removeItem("project_data_list_page_size_v2");
+      }
     } catch {
       // ignore localStorage write errors
     }
