@@ -317,6 +317,10 @@ export default function App() {
   const [projectToDeleteId, setProjectToDeleteId] = useState<string | null>(null);
   const [projectToRename, setProjectToRename] = useState<{ id: string; name: string } | null>(null);
   const [renameInputVal, setRenameInputVal] = useState("");
+  const [isUpdatingProjectImage, setIsUpdatingProjectImage] = useState(false);
+  const [imageUpdateTargetProjectId, setImageUpdateTargetProjectId] = useState<string | null>(null);
+  const changeProjectImageInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingChangeImageProjectIdRef = useRef<string | null>(null);
   const [copyProjectTarget, setCopyProjectTarget] = useState<{ id: string; name: string; username: string; imageUrl: string; isLocked?: boolean } | null>(null);
   const [copyProjectSelectedUsers, setCopyProjectSelectedUsers] = useState<string[]>([]);
   const [copyProjectNewName, setCopyProjectNewName] = useState("");
@@ -1952,6 +1956,96 @@ export default function App() {
       console.error("Failed to rename project", err);
       setNotification({ message: "Failed to rename project.", type: 'error' });
     }
+  };
+
+  const triggerChangeProjectImage = (targetProjectId?: string) => {
+    const pid = targetProjectId || currentProjectId;
+    if (!pid) {
+      setNotification({ message: "Please select a project first.", type: "error" });
+      return;
+    }
+    pendingChangeImageProjectIdRef.current = pid;
+    if (changeProjectImageInputRef.current) {
+      changeProjectImageInputRef.current.value = "";
+      changeProjectImageInputRef.current.click();
+    }
+  };
+
+  const handleChangeProjectImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    const targetId = pendingChangeImageProjectIdRef.current || currentProjectId;
+    if (!file || !targetId) {
+      pendingChangeImageProjectIdRef.current = null;
+      return;
+    }
+
+    if (file.type && !file.type.startsWith("image/")) {
+      setNotification({ message: "Please select a valid image file.", type: "error" });
+      pendingChangeImageProjectIdRef.current = null;
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl.startsWith("data:image/")) {
+        setNotification({ message: "Invalid image data.", type: "error" });
+        pendingChangeImageProjectIdRef.current = null;
+        return;
+      }
+
+      setIsUpdatingProjectImage(true);
+      setImageUpdateTargetProjectId(targetId);
+
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(targetId)}/default-image`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageData: dataUrl }),
+        });
+
+        const rawText = await res.text();
+        let resData: any = {};
+        try {
+          resData = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          resData = {};
+        }
+
+        if (!res.ok || !resData?.imageUrl) {
+          throw new Error(resData?.message || `Failed to update project image (${res.status})`);
+        }
+
+        const newUrl: string = resData.imageUrl;
+        setProjects(prev => prev.map(p => (p.id === targetId ? { ...p, imageUrl: newUrl } : p)));
+        setSelectedStatsProject(prev => (prev && prev.id === targetId ? { ...prev, imageUrl: newUrl } : prev));
+        if (currentProjectId === targetId) {
+          setImage(newUrl);
+        }
+
+        const targetProjectName = projects.find(p => p.id === targetId)?.name;
+        setNotification({
+          message: targetProjectName ? `Updated image for "${targetProjectName}"` : "Project image updated!",
+          type: "success",
+        });
+      } catch (err) {
+        console.error("Failed to update project image:", err);
+        setNotification({
+          message: err instanceof Error ? err.message : "Failed to update project image.",
+          type: "error",
+        });
+      } finally {
+        setIsUpdatingProjectImage(false);
+        setImageUpdateTargetProjectId(null);
+        pendingChangeImageProjectIdRef.current = null;
+      }
+    };
+    reader.onerror = () => {
+      setNotification({ message: "Failed to read the selected image file.", type: "error" });
+      pendingChangeImageProjectIdRef.current = null;
+    };
+    reader.readAsDataURL(file);
   };
 
   const updatePreferences = async (preferences: Partial<User> | string[]) => {
@@ -3736,6 +3830,13 @@ export default function App() {
 
   return (
     <div className="h-screen supports-[height:100dvh]:h-dvh bg-slate-950 text-slate-200 flex flex-col overflow-hidden">
+      <input
+        ref={changeProjectImageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleChangeProjectImageFile}
+      />
       {/* Notification Toast */}
       <AnimatePresence>
         {notification && (
@@ -5443,6 +5544,24 @@ export default function App() {
                   <span>Rename</span>
                 </button>
 
+                {/* Change Image */}
+                <button
+                  type="button"
+                  disabled={isUpdatingProjectImage && imageUpdateTargetProjectId === proj.id}
+                  onClick={() => {
+                    closeKebab();
+                    triggerChangeProjectImage(proj.id);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors disabled:opacity-50"
+                >
+                  {isUpdatingProjectImage && imageUpdateTargetProjectId === proj.id ? (
+                    <Loader2 size={13} className="text-sky-400 animate-spin shrink-0" />
+                  ) : (
+                    <ImageIcon size={13} className="text-sky-400 shrink-0" />
+                  )}
+                  <span>Change Image</span>
+                </button>
+
                 {/* Export Layers */}
                 <button
                   type="button"
@@ -5768,6 +5887,22 @@ export default function App() {
                     <span>{projectSortMode === 'creations' ? 'Top' : 'Recent'}</span>
                   </button>
                 )}
+                {currentProjectId && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingProjectImage}
+                    onClick={() => triggerChangeProjectImage(currentProjectId)}
+                    className="text-[10px] px-2 py-0.5 rounded-md bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 flex items-center gap-1 transition-colors disabled:opacity-50"
+                    title="Change active project image"
+                  >
+                    {isUpdatingProjectImage && imageUpdateTargetProjectId === currentProjectId ? (
+                      <Loader2 size={10} className="animate-spin text-sky-400" />
+                    ) : (
+                      <ImageIcon size={10} className="text-sky-400" />
+                    )}
+                    <span>Change Image</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowSidebar(true)}
@@ -5826,6 +5961,11 @@ export default function App() {
                         className="w-full h-full object-cover"
                         referrerPolicy="no-referrer"
                       />
+                      {isUpdatingProjectImage && imageUpdateTargetProjectId === proj.id && (
+                        <div className="absolute inset-0 bg-black/70 flex items-center justify-center z-20">
+                          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                        </div>
+                      )}
                       <div className="absolute top-0.5 left-0.5 px-1 py-px rounded bg-black/80 text-[8px] font-bold text-amber-300 border border-amber-500/30 flex items-center gap-0.5">
                         <Sparkles size={7} className="text-amber-400 shrink-0" />
                         <span>{proj.creationsCount || 0}</span>
@@ -5888,6 +6028,19 @@ export default function App() {
               
               {currentProjectId && (
                 <div className="flex gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => triggerChangeProjectImage(currentProjectId)}
+                    disabled={isUpdatingProjectImage}
+                    className="p-2.5 rounded-lg transition-all border bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700 hover:text-sky-400 disabled:opacity-50"
+                    title="Change Project Image"
+                  >
+                    {isUpdatingProjectImage && imageUpdateTargetProjectId === currentProjectId ? (
+                      <Loader2 size={16} className="animate-spin text-sky-400" />
+                    ) : (
+                      <ImageIcon size={16} />
+                    )}
+                  </button>
                   <button
                     onClick={exportLayers}
                     className="p-2.5 rounded-lg transition-all border bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700 hover:text-blue-400"
@@ -6000,6 +6153,11 @@ export default function App() {
                             className="w-full h-full object-cover" 
                             referrerPolicy="no-referrer" 
                           />
+                          {isUpdatingProjectImage && imageUpdateTargetProjectId === proj.id && (
+                            <div className="absolute inset-0 bg-black/70 flex items-center justify-center z-20">
+                              <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                            </div>
+                          )}
 
                           {/* Lock status indicator */}
                           {proj.isLocked && (
@@ -8763,16 +8921,28 @@ export default function App() {
             </button>
 
             {currentProjectId && (
-              <button
-                onClick={() => {
-                  setCanvasContextMenu(null);
-                  setShowDataListModal(true);
-                }}
-                className="flex items-center gap-2 px-2.5 py-2 text-slate-200 hover:text-white hover:bg-emerald-600/20 rounded-lg transition-colors group text-left"
-              >
-                <Database size={14} className="text-emerald-400 group-hover:text-emerald-300" />
-                <span className="font-medium">Saved Data List</span>
-              </button>
+              <>
+                <button
+                  onClick={() => {
+                    setCanvasContextMenu(null);
+                    triggerChangeProjectImage(currentProjectId);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 text-slate-200 hover:text-white hover:bg-sky-600/20 rounded-lg transition-colors group text-left"
+                >
+                  <ImageIcon size={14} className="text-sky-400 group-hover:text-sky-300" />
+                  <span className="font-medium">Change Project Image</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setCanvasContextMenu(null);
+                    setShowDataListModal(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 text-slate-200 hover:text-white hover:bg-emerald-600/20 rounded-lg transition-colors group text-left"
+                >
+                  <Database size={14} className="text-emerald-400 group-hover:text-emerald-300" />
+                  <span className="font-medium">Saved Data List</span>
+                </button>
+              </>
             )}
 
             {currentProjectId && (

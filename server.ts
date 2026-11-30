@@ -1934,6 +1934,7 @@ cachedLocalFontFiles = null;
   // Project Saved Data List Endpoints
   app.get("/api/projects/:projectId/data-list", async (req, res) => {
     try {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
       const { projectId } = req.params;
       const mode = String(req.query.mode || "all");
       const rawDateLayerIds = typeof req.query.dateLayerIds === "string" ? req.query.dateLayerIds : "";
@@ -3731,6 +3732,14 @@ cachedLocalFontFiles = null;
       console.error("Error copying project to another account:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
+  });
+
+  // Ensure unknown /api routes return JSON 404 instead of falling through to SPA index.html
+  app.use("/api", (req, res) => {
+    res.status(404).json({
+      success: false,
+      message: `API endpoint not found: ${req.method} ${req.url}`,
+    });
   });
 
   // Error handler

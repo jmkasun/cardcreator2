@@ -2021,6 +2021,7 @@ function computeServerPriceTotals(
 // Project Saved Data List Endpoints
 app.get("/api/projects/:projectId/data-list", async (req, res) => {
   try {
+    setNoCacheHeaders(res);
     const { projectId } = req.params;
     const mode = String(req.query.mode || "all");
     const rawDateLayerIds = typeof req.query.dateLayerIds === "string" ? req.query.dateLayerIds : "";

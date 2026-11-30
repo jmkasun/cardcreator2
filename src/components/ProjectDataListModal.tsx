@@ -1231,16 +1231,22 @@ export function ProjectDataListModal({
   };
 
   const fetchProjectTemplates = async () => {
-    if (!project.id || project.id === "temp") {
+    if (!project.id?.trim() || project.id === "temp") {
       setProjectTemplates([]);
       return;
     }
     setIsLoadingTemplates(true);
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}/templates`);
+      const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}/templates`, {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
       if (res.ok) {
-        const data = await res.json();
-        setProjectTemplates(Array.isArray(data.templates) ? data.templates : []);
+        const text = await res.text();
+        if (!text.trimStart().startsWith("<")) {
+          const data = JSON.parse(text);
+          setProjectTemplates(Array.isArray(data.templates) ? data.templates : []);
+        }
       }
     } catch (err) {
       console.error("Failed to fetch project templates:", err);
@@ -1799,7 +1805,7 @@ export function ProjectDataListModal({
       return null;
     }
 
-    if (!project.id || project.id === "temp") return null;
+    if (!project.id?.trim() || project.id === "temp") return null;
 
     const seq = ++dbFetchSeqRef.current;
     if (!opts?.silentLoading) {
@@ -1816,11 +1822,37 @@ export function ProjectDataListModal({
         groupBy: opts?.groupBy,
       });
 
-      const res = await fetch(url);
-      if (seq !== dbFetchSeqRef.current) return null;
-      if (res.ok) {
-        const data = await res.json();
-        if (seq !== dbFetchSeqRef.current) return null;
+      const fetchJsonWithWarmupRetry = async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const res = await fetch(url, {
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+          });
+          if (seq !== dbFetchSeqRef.current) return { cancelled: true as const };
+          if (!res.ok) {
+            return { cancelled: false as const, ok: false as const, status: res.status };
+          }
+          const rawText = await res.text();
+          if (seq !== dbFetchSeqRef.current) return { cancelled: true as const };
+          const trimmed = rawText.trimStart();
+          if (trimmed.startsWith("<")) {
+            if (attempt === 0) {
+              await new Promise(resolve => window.setTimeout(resolve, 400));
+              if (seq !== dbFetchSeqRef.current) return { cancelled: true as const };
+              continue;
+            }
+            return { cancelled: false as const, ok: false as const, nonJson: true as const };
+          }
+          const parsed = trimmed ? JSON.parse(trimmed) : {};
+          return { cancelled: false as const, ok: true as const, data: parsed };
+        }
+        return { cancelled: false as const, ok: false as const };
+      };
+
+      const result = await fetchJsonWithWarmupRetry();
+      if (result.cancelled) return null;
+      if (result.ok) {
+        const data = result.data;
         const loaded: ProjectDataItem[] = Array.isArray(data.items) ? data.items : [];
         const nextPage = typeof data.page === "number" && data.page >= 1 ? data.page : 1;
         const nextTotalPages = typeof data.totalPages === "number" && data.totalPages >= 1 ? data.totalPages : 1;
@@ -2077,9 +2109,17 @@ export function ProjectDataListModal({
       setIsLiveApiLoading(false);
     }
 
-    if (project.id && project.id !== "temp") {
-      fetch(`/api/projects/${encodeURIComponent(project.id)}/data-list/settings`)
-        .then(res => (res.ok ? res.json() : null))
+    if (project.id?.trim() && project.id !== "temp") {
+      fetch(`/api/projects/${encodeURIComponent(project.id)}/data-list/settings`, {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      })
+        .then(async res => {
+          if (!res.ok) return null;
+          const text = await res.text();
+          if (text.trimStart().startsWith("<")) return null;
+          return JSON.parse(text);
+        })
         .then(data => {
           if (cancelled) return;
           let effectiveFilter: DefaultDateFilter = initialDefaultFilter;
@@ -3958,9 +3998,16 @@ export function ProjectDataListModal({
     }
 
     const url = buildDataListUrl({ filterMode: dateFilterMode, limit: 0 });
-    const res = await fetch(url);
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
     if (!res.ok) throw new Error("Failed to load full record list");
-    const data = await res.json();
+    const rawText = await res.text();
+    if (rawText.trimStart().startsWith("<")) {
+      throw new Error("Server returned an unexpected HTML response instead of JSON");
+    }
+    const data = rawText.trim() ? JSON.parse(rawText) : {};
     const allMatched: ProjectDataItem[] = Array.isArray(data.items) ? data.items : [];
     return selectedIds.size > 0
       ? allMatched.filter(i => selectedIds.has(i.id))
