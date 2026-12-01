@@ -289,6 +289,8 @@ export default function App() {
   const [selectedStatsProject, setSelectedStatsProject] = useState<ImageProject | null>(null);
   const [openKebabProjectId, setOpenKebabProjectId] = useState<string | null>(null);
   const [kebabMenuPos, setKebabMenuPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
+  const [openLayerKebabId, setOpenLayerKebabId] = useState<string | null>(null);
+  const [layerKebabPos, setLayerKebabPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
   const [showDataListModal, setShowDataListModal] = useState(false);
   const [metricsDateRange, setMetricsDateRange] = useState<'alltime' | 'today' | 'yesterday' | 'week' | 'month' | 'custom'>('alltime');
   const [metricsCustomStartDate, setMetricsCustomStartDate] = useState<string>(() => {
@@ -492,6 +494,20 @@ export default function App() {
       document.removeEventListener("keydown", handleEscape);
     };
   }, [showUserMenu]);
+
+  useEffect(() => {
+    if (!openLayerKebabId) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenLayerKebabId(null);
+        setLayerKebabPos(null);
+      }
+    };
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [openLayerKebabId]);
 
   // Track mobile visual viewport (keyboard height changes)
   useEffect(() => {
@@ -5701,6 +5717,146 @@ export default function App() {
           );
         })()}
 
+        {/* Floating Viewport-Clamped Layer Kebab Menu */}
+        {openLayerKebabId && layerKebabPos && (() => {
+          const layerIndex = layers.findIndex(l => l.id === openLayerKebabId);
+          if (layerIndex === -1) return null;
+          const layer = layers[layerIndex];
+          const isProjectLocked = Boolean(projects.find(p => p.id === currentProjectId)?.isLocked);
+          const closeLayerKebab = () => {
+            setOpenLayerKebabId(null);
+            setLayerKebabPos(null);
+          };
+          return (
+            <>
+              <div
+                className="fixed inset-0 z-[124] cursor-default"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeLayerKebab();
+                }}
+              />
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  left: `${layerKebabPos.left}px`,
+                  top: layerKebabPos.top !== undefined ? `${layerKebabPos.top}px` : undefined,
+                  bottom: layerKebabPos.bottom !== undefined ? `${layerKebabPos.bottom}px` : undefined,
+                }}
+                className="fixed z-[125] w-48 min-w-[192px] max-h-[calc(100vh-16px)] overflow-y-auto bg-slate-900/95 backdrop-blur-md border border-slate-700/90 rounded-xl shadow-2xl p-1 animate-in fade-in zoom-in-95 duration-100 flex flex-col gap-0.5 text-xs text-slate-200"
+              >
+                {/* Visibility Toggle */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeLayerKebab();
+                    updateLayer(layer.id, { visible: layer.visible !== false ? false : true });
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors"
+                >
+                  {layer.visible !== false ? (
+                    <>
+                      <EyeOff size={13} className="text-slate-400 shrink-0" />
+                      <span>Hide Layer</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye size={13} className="text-blue-400 shrink-0" />
+                      <span>Show Layer</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Stay / Reset After Copy Toggle */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeLayerKebab();
+                    updateLayer(layer.id, { resetAfterCopy: !layer.resetAfterCopy });
+                  }}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors"
+                  title={layer.resetAfterCopy ? "Reset after copy: Content clears on copy" : "Stay on copy: Content stays unchanged on copy"}
+                >
+                  <span className="flex items-center gap-2">
+                    <RefreshCw size={13} className={layer.resetAfterCopy ? "text-amber-400 shrink-0" : "text-slate-400 shrink-0"} />
+                    <span>After Copy</span>
+                  </span>
+                  <span
+                    className={cn(
+                      "px-1.5 py-0.5 rounded text-[10px] font-semibold border",
+                      layer.resetAfterCopy
+                        ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
+                        : "bg-slate-800 text-slate-300 border-slate-700"
+                    )}
+                  >
+                    {layer.resetAfterCopy ? "Reset" : "Stay"}
+                  </span>
+                </button>
+
+                <div className="my-0.5 border-t border-slate-800" />
+
+                {/* Move Up */}
+                <button
+                  type="button"
+                  disabled={isProjectLocked || layerIndex === 0}
+                  onClick={() => {
+                    closeLayerKebab();
+                    moveLayer(layer.id, 'up');
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <ChevronUp size={13} className="text-slate-400 shrink-0" />
+                  <span>Move Up</span>
+                </button>
+
+                {/* Move Down */}
+                <button
+                  type="button"
+                  disabled={isProjectLocked || layerIndex === layers.length - 1}
+                  onClick={() => {
+                    closeLayerKebab();
+                    moveLayer(layer.id, 'down');
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <ChevronDown size={13} className="text-slate-400 shrink-0" />
+                  <span>Move Down</span>
+                </button>
+
+                {/* Duplicate Layer */}
+                <button
+                  type="button"
+                  disabled={isProjectLocked}
+                  onClick={() => {
+                    closeLayerKebab();
+                    duplicateLayer(layer.id);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-left transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <Copy size={13} className="text-blue-400 shrink-0" />
+                  <span>Duplicate Layer</span>
+                </button>
+
+                <div className="my-0.5 border-t border-slate-800" />
+
+                {/* Delete Layer */}
+                <button
+                  type="button"
+                  disabled={isProjectLocked}
+                  onClick={() => {
+                    closeLayerKebab();
+                    deleteLayer(layer.id);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-red-500/20 text-red-400 hover:text-red-300 text-left transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                >
+                  <Trash2 size={13} className="shrink-0" />
+                  <span>Delete Layer</span>
+                </button>
+              </div>
+            </>
+          );
+        })()}
+
         {/* Image Creation Analytics Modal */}
         {selectedStatsProject && (
           <div 
@@ -6122,6 +6278,10 @@ export default function App() {
                 setOpenKebabProjectId(null);
                 setKebabMenuPos(null);
               }
+              if (openLayerKebabId) {
+                setOpenLayerKebabId(null);
+                setLayerKebabPos(null);
+              }
             }}
             className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar pb-72 md:pb-8"
           >
@@ -6347,23 +6507,22 @@ export default function App() {
                             {/* Actions & Header */}
                             <div className="flex items-center justify-between gap-2 overflow-hidden border-b border-slate-700/30 pb-2 mb-1">
                               <div className="flex items-center gap-2 overflow-hidden flex-1">
-                                <button
-                                  tabIndex={-1}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    updateLayer(layer.id, { visible: layer.visible !== false ? false : true });
-                                  }}
-                                  className="p-1 hover:text-blue-400 text-slate-400 hover:bg-slate-700/50 rounded transition-all shrink-0"
-                                  title={layer.visible !== false ? "Hide Layer" : "Show Layer"}
-                                >
-                                  {layer.visible !== false ? <Eye size={14} /> : <EyeOff size={14} className="text-slate-500" />}
-                                </button>
                                 <Type size={12} className="shrink-0 opacity-50" />
                                 <span 
                                   className="text-base font-normal tracking-wider truncate text-inherit flex items-center gap-1.5"
                                   style={{ fontFamily: `"${layer.fontFamily}", sans-serif` }}
                                 >
                                   {layer.name}
+                                  {layer.visible === false && (
+                                    <span className="text-[9px] bg-slate-700/60 text-slate-400 border border-slate-600/50 px-1.5 py-0.5 rounded font-sans uppercase font-bold tracking-tight flex items-center gap-0.5 shrink-0" title="Layer is hidden">
+                                      <EyeOff size={9} /> Hidden
+                                    </span>
+                                  )}
+                                  {layer.resetAfterCopy && (
+                                    <span className="text-[9px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded font-sans uppercase font-bold tracking-tight shrink-0" title="Resets content after copy">
+                                      Reset
+                                    </span>
+                                  )}
                                   {layer.isListLabel ? (
                                     <span className="text-[9px] bg-purple-500/20 text-purple-300 border border-purple-500/30 px-1.5 py-0.5 rounded font-sans uppercase font-bold tracking-tight">Option Label</span>
                                   ) : layer.isNumberLabel ? (
@@ -6399,10 +6558,11 @@ export default function App() {
                               
                               <div className="flex items-center gap-1 shrink-0">
                                 {layer.type === 'date' && (
-                                  <div className="relative group/date mr-1.5">
+                                  <div className="relative group/date">
                                     <button
                                       tabIndex={-1}
                                       className="p-1 hover:text-blue-400 transition-all flex items-center justify-center"
+                                      title="Pick Date"
                                     >
                                       <Calendar size={14} />
                                     </button>
@@ -6425,71 +6585,38 @@ export default function App() {
                                   tabIndex={-1}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    updateLayer(layer.id, { resetAfterCopy: !layer.resetAfterCopy });
+                                    if (openLayerKebabId === layer.id) {
+                                      setOpenLayerKebabId(null);
+                                      setLayerKebabPos(null);
+                                      return;
+                                    }
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    const menuWidth = 192;
+                                    const margin = 10;
+                                    const idealLeft = rect.right - menuWidth >= margin
+                                      ? rect.right - menuWidth
+                                      : Math.max(margin, rect.left - 36);
+                                    const clampedLeft = Math.max(margin, Math.min(idealLeft, window.innerWidth - menuWidth - margin));
+                                    const approxMenuHeight = 235;
+                                    const openUpward = rect.bottom + approxMenuHeight > window.innerHeight - margin && rect.top > approxMenuHeight;
+                                    setLayerKebabPos(
+                                      openUpward
+                                        ? { left: clampedLeft, bottom: Math.max(margin, window.innerHeight - rect.top + 4) }
+                                        : { left: clampedLeft, top: Math.max(margin, rect.bottom + 4) }
+                                    );
+                                    setOpenLayerKebabId(layer.id);
                                   }}
                                   className={cn(
-                                    "px-1.5 py-0.5 rounded text-[10px] font-sans font-medium flex items-center gap-1 transition-all border shrink-0",
-                                    layer.resetAfterCopy
-                                      ? "bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30"
-                                      : "bg-slate-800/80 text-slate-400 border-slate-700/60 hover:text-slate-200 hover:border-slate-600"
+                                    "p-1 rounded-md transition-all flex items-center justify-center border",
+                                    openLayerKebabId === layer.id
+                                      ? "bg-slate-800 text-white border-blue-500/60 ring-1 ring-blue-500/40"
+                                      : "bg-slate-800/60 hover:bg-slate-700/80 text-slate-400 hover:text-white border-slate-700/50"
                                   )}
-                                  title={layer.resetAfterCopy ? "Reset after copy: Ticked (content clears on copy)" : "Reset after copy: Unticked (stays unchanged on copy)"}
+                                  title="Layer Actions"
+                                  aria-expanded={openLayerKebabId === layer.id}
+                                  aria-haspopup="menu"
                                 >
-                                  <RefreshCw size={10} className={layer.resetAfterCopy ? "text-amber-400" : "text-slate-500"} />
-                                  <span>{layer.resetAfterCopy ? "Reset" : "Stay"}</span>
-                                </button>
-                                <div className="flex items-center border border-slate-700/60 rounded bg-slate-800/80 shrink-0">
-                                  <button
-                                    type="button"
-                                    tabIndex={-1}
-                                    disabled={isProjectLocked || layerIndex === 0}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveLayer(layer.id, 'up');
-                                    }}
-                                    className="p-0.5 hover:text-blue-400 text-slate-400 transition-all disabled:opacity-25 disabled:cursor-not-allowed"
-                                    title="Move Layer Up"
-                                  >
-                                    <ChevronUp size={13} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    tabIndex={-1}
-                                    disabled={isProjectLocked || layerIndex === layers.length - 1}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      moveLayer(layer.id, 'down');
-                                    }}
-                                    className="p-0.5 hover:text-blue-400 text-slate-400 transition-all disabled:opacity-25 disabled:cursor-not-allowed border-l border-slate-700/60"
-                                    title="Move Layer Down"
-                                  >
-                                    <ChevronDown size={13} />
-                                  </button>
-                                </div>
-                                <button
-                                  type="button"
-                                  tabIndex={-1}
-                                  disabled={isProjectLocked}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    duplicateLayer(layer.id);
-                                  }}
-                                  className="p-1 hover:text-blue-400 transition-all disabled:opacity-30"
-                                  title="Duplicate Layer"
-                                >
-                                  <Copy size={13} />
-                                </button>
-                                <button
-                                  tabIndex={-1}
-                                  disabled={isProjectLocked}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    deleteLayer(layer.id);
-                                  }}
-                                  className="p-1 hover:text-red-400 transition-all disabled:opacity-30"
-                                  title="Delete Layer"
-                                >
-                                  <Trash2 size={14} />
+                                  <MoreVertical size={14} />
                                 </button>
                               </div>
                             </div>
