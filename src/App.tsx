@@ -421,18 +421,6 @@ export default function App() {
     }
   }, [notification]);
 
-  useEffect(() => {
-    const checkHealth = async () => {
-      try {
-        const res = await fetch("/api/health");
-        const data = await res.json();
-        console.log("Server health:", data);
-      } catch (err) {
-        console.error("Server health check failed:", err);
-      }
-    };
-    checkHealth();
-  }, []);
 
   useEffect(() => {
     localStorage.setItem("sidebar_width", sidebarWidth.toString());
@@ -469,10 +457,17 @@ export default function App() {
 
   useEffect(() => {
     setShowUserMenu(false);
-    if (user?.username) {
-      fetchProjects();
-      fetchFonts();
-    }
+    if (!user?.username) return;
+    let cancelled = false;
+    (async () => {
+      await fetchProjects();
+      if (!cancelled) {
+        await fetchFonts();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [user?.username]);
 
   useEffect(() => {
@@ -991,7 +986,17 @@ export default function App() {
       }
     }
     if (needed.size === 0) return;
-    await Promise.all(Array.from(needed.values()).map(loadSingleFont));
+    const queue = Array.from(needed.values());
+    const concurrency = Math.min(2, queue.length);
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (cursor < queue.length) {
+          const item = queue[cursor++];
+          if (item) await loadSingleFont(item);
+        }
+      })
+    );
   };
 
   const fetchFonts = async (force = false): Promise<Font[]> => {
@@ -1208,6 +1213,9 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: cleanUsername, password }),
+        signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(25000)
+          : undefined,
       });
       const data = await res.json().catch(() => ({ success: false, message: "Unable to sign in right now. Please try again." }));
       if (res.ok && data.success) {
@@ -1222,8 +1230,12 @@ export default function App() {
       } else {
         setError(data.message || "Invalid username or password");
       }
-    } catch {
-      setError("Unable to reach server. Please try again.");
+    } catch (err: any) {
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+        setError("Login timed out while waiting for database. Please try again in a moment.");
+      } else {
+        setError("Unable to reach server. Please try again.");
+      }
     } finally {
       setLoading(false);
     }

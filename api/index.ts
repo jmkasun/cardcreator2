@@ -82,8 +82,14 @@ const pool =
       rejectUnauthorized: false,
     },
     max: 1,
-    idleTimeoutMillis: 1500,
-    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 500,
+    connectionTimeoutMillis: 8000,
+    statement_timeout: 15000,
+    lock_timeout: 4000,
+    idle_in_transaction_session_timeout: 10000,
+    query_timeout: 18000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
     allowExitOnIdle: true,
   });
 if (!globalForPool.__fontAppApiPool) {
@@ -102,6 +108,32 @@ function isSlotExhaustedError(err: any): boolean {
   );
 }
 
+function isQueryTimeoutError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '57014' ||
+    code === '55P03' ||
+    msg.includes('statement timeout') ||
+    msg.includes('lock timeout') ||
+    msg.includes('query read timeout') ||
+    msg.includes('canceling statement due to')
+  );
+}
+
+function isReadOnlyOrDiskFullError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '25006' ||
+    code === '53100' ||
+    msg.includes('read-only') ||
+    msg.includes('read only') ||
+    msg.includes('disk full') ||
+    msg.includes('no space left')
+  );
+}
+
 function isTransientDbDisconnect(err: any): boolean {
   const code = String(err?.code || '').toUpperCase();
   const msg = String(err?.message || '').toLowerCase();
@@ -109,7 +141,6 @@ function isTransientDbDisconnect(err: any): boolean {
     code === '57P01' ||
     code === '57P02' ||
     code === '57P03' ||
-    code === '53300' ||
     code === '08006' ||
     code === '08003' ||
     code === 'ECONNRESET' ||
@@ -123,6 +154,28 @@ function isTransientDbDisconnect(err: any): boolean {
     msg.includes('connection reset') ||
     msg.includes('econnreset')
   );
+}
+
+function handleKnownDbError(
+  res: express.Response,
+  err: any,
+  busyMessage = "Database is temporarily busy. Please try again in a moment."
+): boolean {
+  if (isSlotExhaustedError(err) || isQueryTimeoutError(err)) {
+    res.status(503).json({
+      success: false,
+      message: busyMessage,
+    });
+    return true;
+  }
+  if (isReadOnlyOrDiskFullError(err)) {
+    res.status(507).json({
+      success: false,
+      message: "Database storage limit reached (read-only mode). Please free up space and try again.",
+    });
+    return true;
+  }
+  return false;
 }
 
 // In-memory LRU-like cache for binary project images to eliminate repeated DB reads
@@ -151,35 +204,34 @@ function setCachedTemplateImage(id: string, buffer: Buffer, contentType: string)
 pool.on('error', (err: any) => {
   // Managed Postgres providers routinely close idle connections (57P01).
   // pg.Pool automatically evicts the closed idle client and reconnects on the next query.
-  if (isTransientDbDisconnect(err)) {
+  if (isTransientDbDisconnect(err) || isSlotExhaustedError(err)) {
     return;
   }
   console.warn('[DB Pool] Idle client warning:', err?.message || String(err));
 });
 
-// Helper for resilient DB queries with automatic retry on transient connection/slot errors
-async function safeQuery(text: string, params: any[] = [], retriesValue = 3): Promise<pg.QueryResult<any>> {
-  let effectiveMaxRetries = retriesValue;
+// Helper for resilient DB queries with targeted retry only on transient connection/slot errors
+async function safeQuery(text: string, params: any[] = [], retriesValue = 2): Promise<pg.QueryResult<any>> {
+  const effectiveMaxRetries = Math.min(Math.max(0, retriesValue), 3);
   for (let i = 0; i <= effectiveMaxRetries; i++) {
     try {
       return await pool.query(text, params);
     } catch (err: any) {
+      if (isQueryTimeoutError(err) || isReadOnlyOrDiskFullError(err)) {
+        throw err;
+      }
       const errMsg = err?.message?.toLowerCase() || '';
       const slotBusy = isSlotExhaustedError(err);
-      if (slotBusy && effectiveMaxRetries < 6) {
-        effectiveMaxRetries = 6;
-      }
       const isConnError =
         isTransientDbDisconnect(err) ||
         slotBusy ||
         errMsg.includes('client is offline') ||
-        errMsg.includes('timeout') ||
-        errMsg.includes('terminated') ||
+        errMsg.includes('connection timeout') ||
         errMsg.includes('econnreset');
 
       if (isConnError && i < effectiveMaxRetries) {
-        const baseDelay = slotBusy ? 500 * (i + 1) : 400 * (i + 1);
-        const delay = baseDelay + Math.random() * 400;
+        const baseDelay = slotBusy ? 300 * (i + 1) : 200 * (i + 1);
+        const delay = baseDelay + Math.random() * 200;
         await new Promise(resolve => setTimeout(resolve, delay));
         continue;
       }
@@ -195,7 +247,7 @@ const missingFontCache = new Map<string, number>();
 const MISSING_FONT_TTL_MS = 30000;
 let cachedDbFontNames: string[] | null = null;
 let lastFontNamesFetch = 0;
-const FONT_NAMES_CACHE_TTL = 60000;
+const FONT_NAMES_CACHE_TTL = 300000;
 
 function getFontContentType(filename: string, buffer?: Buffer): string {
   const ext = path.extname(filename).toLowerCase();
@@ -736,10 +788,11 @@ app.post("/api/register", async (req, res) => {
     }
 
     if (HAS_POSTGRES) {
-      await initDb();
-      const existing = await safeQuery(
-        "SELECT username FROM users WHERE LOWER(TRIM(username)) = LOWER($1)",
-        [cleanUsername]
+      const existing = await runWithSchema(() =>
+        safeQuery(
+          "SELECT username FROM users WHERE LOWER(TRIM(username)) = LOWER($1)",
+          [cleanUsername]
+        )
       );
       if (existing.rowCount && existing.rowCount > 0) {
         return res.status(400).json({ success: false, message: "Username is already taken" });
@@ -790,11 +843,8 @@ app.post("/api/register", async (req, res) => {
       defaultFontColor: null,
     });
   } catch (err) {
-    if (isSlotExhaustedError(err)) {
-      return res.status(503).json({
-        success: false,
-        message: "Database is temporarily busy. Please try creating your account again in a moment.",
-      });
+    if (handleKnownDbError(res, err, "Database is temporarily busy. Please try creating your account again in a moment.")) {
+      return;
     }
     console.error("Register error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
@@ -863,11 +913,8 @@ app.post("/api/login", async (req, res) => {
     
     res.status(401).json({ success: false, message: "Invalid username or password" });
   } catch (err) {
-    if (isSlotExhaustedError(err)) {
-      return res.status(503).json({
-        success: false,
-        message: "Database is temporarily busy. Please try logging in again in a moment.",
-      });
+    if (handleKnownDbError(res, err, "Database is temporarily busy. Please try logging in again in a moment.")) {
+      return;
     }
     console.error("Login error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
@@ -1509,6 +1556,7 @@ app.get("/api/images", async (req, res) => {
       res.json(mapped);
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Fetch images error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1522,33 +1570,36 @@ app.post("/api/images", async (req, res) => {
     let verQuery = "";
     
     if (HAS_POSTGRES) {
-      await initDb();
       const isNewDataImage = typeof imageUrl === "string" && imageUrl.startsWith("data:");
       
       if (isNewDataImage) {
-        const upsertRes = await safeQuery(
-          `INSERT INTO font_app_images (id, username, image_url, layers, name, is_locked, image_updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
-           ON CONFLICT (id) DO UPDATE SET
-           username = EXCLUDED.username,
-           image_url = EXCLUDED.image_url,
-           layers = EXCLUDED.layers,
-           name = EXCLUDED.name,
-           is_locked = EXCLUDED.is_locked,
-           image_updated_at = CURRENT_TIMESTAMP
-           RETURNING COALESCE(image_updated_at, created_at) as "imageUpdatedAt"`,
-          [id, username, imageUrl, JSON.stringify(layers || []), name || "New Project", !!isLocked]
+        const upsertRes = await runWithSchema(() =>
+          safeQuery(
+            `INSERT INTO font_app_images (id, username, image_url, layers, name, is_locked, image_updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+             ON CONFLICT (id) DO UPDATE SET
+             username = EXCLUDED.username,
+             image_url = EXCLUDED.image_url,
+             layers = EXCLUDED.layers,
+             name = EXCLUDED.name,
+             is_locked = EXCLUDED.is_locked,
+             image_updated_at = CURRENT_TIMESTAMP
+             RETURNING COALESCE(image_updated_at, created_at) as "imageUpdatedAt"`,
+            [id, username, imageUrl, JSON.stringify(layers || []), name || "New Project", !!isLocked]
+          )
         );
         projectImageCache.delete(id);
         const ts = upsertRes.rows[0]?.imageUpdatedAt ? new Date(upsertRes.rows[0].imageUpdatedAt).getTime() : Date.now();
         verQuery = `?v=${ts}`;
       } else {
-        const updateRes = await safeQuery(
-          `UPDATE font_app_images 
-           SET layers = $1, name = $2, is_locked = $3 
-           WHERE id = $4 AND username = $5
-           RETURNING COALESCE(image_updated_at, created_at) as "imageUpdatedAt"`,
-          [JSON.stringify(layers || []), name || "Project", !!isLocked, id, username]
+        const updateRes = await runWithSchema(() =>
+          safeQuery(
+            `UPDATE font_app_images 
+             SET layers = $1, name = $2, is_locked = $3 
+             WHERE id = $4 AND username = $5
+             RETURNING COALESCE(image_updated_at, created_at) as "imageUpdatedAt"`,
+            [JSON.stringify(layers || []), name || "Project", !!isLocked, id, username]
+          )
         );
 
         if (updateRes.rowCount === 0) {
@@ -1578,6 +1629,9 @@ app.post("/api/images", async (req, res) => {
     }
     res.json({ success: true, id, imageUrl: `/api/images/${id}/image${verQuery}` });
   } catch (err) {
+    if (handleKnownDbError(res, err, "Database is temporarily busy. Please try saving again in a moment.")) {
+      return;
+    }
     console.error("Save image error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1587,16 +1641,28 @@ app.delete("/api/images/:id", async (req, res) => {
   try {
     const { id } = req.params;
     
-    if (process.env.DATABASE_URL) {
-      await initDb();
-      const tplRows = await safeQuery("SELECT id FROM font_app_project_templates WHERE project_id = $1", [id]);
-      for (const row of tplRows.rows) {
+    if (HAS_POSTGRES) {
+      const delRes = await runWithSchema(() =>
+        safeQuery(
+          `WITH del_tpl AS (
+             DELETE FROM font_app_project_templates WHERE project_id = $1 RETURNING id
+           ),
+           del_data AS (
+             DELETE FROM font_app_project_data WHERE project_id = $1
+           ),
+           del_settings AS (
+             DELETE FROM font_app_project_data_settings WHERE project_id = $1
+           ),
+           del_img AS (
+             DELETE FROM font_app_images WHERE id = $1
+           )
+           SELECT id FROM del_tpl`,
+          [id]
+        )
+      );
+      for (const row of delRes.rows) {
         projectTemplateImageCache.delete(row.id);
       }
-      await safeQuery("DELETE FROM font_app_project_templates WHERE project_id = $1", [id]);
-      await safeQuery("DELETE FROM font_app_project_data WHERE project_id = $1", [id]);
-      await safeQuery("DELETE FROM font_app_project_data_settings WHERE project_id = $1", [id]);
-      await safeQuery("DELETE FROM font_app_images WHERE id = $1", [id]);
     } else {
       const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
       data.images = data.images.filter((img: any) => img.id !== id);
@@ -1606,6 +1672,7 @@ app.delete("/api/images/:id", async (req, res) => {
     projectImageCache.delete(id);
     res.json({ success: true });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Delete image error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -2525,6 +2592,7 @@ app.get("/api/projects/:projectId/data-list", async (req, res) => {
       });
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching project data list in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -2579,15 +2647,27 @@ app.post("/api/projects/:projectId/data-list", async (req, res) => {
       let nextOrder = Number(maxRes.rows[0]?.max_order ?? -1) + 1;
 
       const insertedItems: any[] = [];
-      for (const entry of inputList) {
-        const rowId = entry.id || `pd_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-        const rowName = String(entry.rowName ?? "");
-        const rowValues = entry.rowValues || {};
-        const sortOrder = nextOrder++;
+      const CHUNK_SIZE = 100;
+      const baseTime = Date.now();
+      for (let start = 0; start < inputList.length; start += CHUNK_SIZE) {
+        const chunk = inputList.slice(start, start + CHUNK_SIZE);
+        const valueTuples: string[] = [];
+        const batchParams: any[] = [];
+        chunk.forEach((entry, idx) => {
+          const rowId = entry.id || `pd_${baseTime}_${start + idx}_${Math.random().toString(36).substring(2, 8)}`;
+          const rowName = String(entry.rowName ?? "");
+          const rowValues = JSON.stringify(entry.rowValues || {});
+          const sortOrder = nextOrder++;
+          const base = idx * 6;
+          valueTuples.push(
+            `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::jsonb, $${base + 6}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+          );
+          batchParams.push(rowId, projectId, username || "user", rowName, rowValues, sortOrder);
+        });
 
         const insRes = await safeQuery(
           `INSERT INTO font_app_project_data (id, project_id, username, row_name, row_values, sort_order, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+           VALUES ${valueTuples.join(", ")}
            ON CONFLICT (id) DO UPDATE SET
              row_name = EXCLUDED.row_name,
              row_values = EXCLUDED.row_values,
@@ -2596,11 +2676,9 @@ app.post("/api/projects/:projectId/data-list", async (req, res) => {
            RETURNING id, project_id as "projectId", username, row_name as "rowName",
                      row_values as "rowValues", sort_order as "sortOrder",
                      created_at as "createdAt", updated_at as "updatedAt"`,
-          [rowId, projectId, username || "user", rowName, JSON.stringify(rowValues), sortOrder]
+          batchParams
         );
-        if (insRes.rows[0]) {
-          insertedItems.push(insRes.rows[0]);
-        }
+        insertedItems.push(...insRes.rows);
       }
       return res.json({ success: true, items: insertedItems });
     } else {
@@ -2633,6 +2711,7 @@ app.post("/api/projects/:projectId/data-list", async (req, res) => {
       return res.json({ success: true, items: insertedItems });
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error adding project data list items in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -3614,20 +3693,30 @@ app.post("/api/admin/projects/:projectId/copy", async (req, res) => {
         const inserted = insertRes.rows[0];
 
         if (dataRows.length > 0) {
-          for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
-            const r = dataRows[rIdx];
-            const newRowId = `pdi_${Date.now().toString(36)}_${idx}_${rIdx}_${Math.random().toString(36).slice(2, 6)}`;
-            await safeQuery(
-              `INSERT INTO font_app_project_data (id, project_id, username, row_name, row_values, sort_order)
-               VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
-              [
+          const CHUNK_SIZE = 100;
+          const baseTime = Date.now().toString(36);
+          for (let start = 0; start < dataRows.length; start += CHUNK_SIZE) {
+            const chunk = dataRows.slice(start, start + CHUNK_SIZE);
+            const valueTuples: string[] = [];
+            const batchParams: any[] = [];
+            chunk.forEach((r: any, chunkIdx: number) => {
+              const rIdx = start + chunkIdx;
+              const newRowId = `pdi_${baseTime}_${idx}_${rIdx}_${Math.random().toString(36).slice(2, 6)}`;
+              const base = chunkIdx * 6;
+              valueTuples.push(`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::jsonb, $${base + 6})`);
+              batchParams.push(
                 newRowId,
                 newProjectId,
                 targetUser,
                 r.row_name || "",
                 JSON.stringify(r.row_values || {}),
-                Number(r.sort_order ?? rIdx),
-              ]
+                Number(r.sort_order ?? rIdx)
+              );
+            });
+            await safeQuery(
+              `INSERT INTO font_app_project_data (id, project_id, username, row_name, row_values, sort_order)
+               VALUES ${valueTuples.join(", ")}`,
+              batchParams
             );
           }
         }
@@ -3643,14 +3732,22 @@ app.post("/api/admin/projects/:projectId/copy", async (req, res) => {
         ).rows;
 
         const tplIdMap = new Map<string, string>();
-        for (let tIdx = 0; tIdx < templateRows.length; tIdx++) {
-          const tpl = templateRows[tIdx];
-          const newTplId = `tpl_${Date.now().toString(36)}_${idx}_${tIdx}_${Math.random().toString(36).slice(2, 6)}`;
-          tplIdMap.set(tpl.id, newTplId);
+        if (templateRows.length > 0) {
+          const tplTuples: string[] = [];
+          const tplParams: any[] = [];
+          const baseTime = Date.now().toString(36);
+          for (let tIdx = 0; tIdx < templateRows.length; tIdx++) {
+            const tpl = templateRows[tIdx];
+            const newTplId = `tpl_${baseTime}_${idx}_${tIdx}_${Math.random().toString(36).slice(2, 6)}`;
+            tplIdMap.set(tpl.id, newTplId);
+            const base = tIdx * 4;
+            tplTuples.push(`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4})`);
+            tplParams.push(newTplId, newProjectId, tpl.name || "Template Image", tpl.image_data || "");
+          }
           await safeQuery(
             `INSERT INTO font_app_project_templates (id, project_id, name, image_data)
-             VALUES ($1, $2, $3, $4)`,
-            [newTplId, newProjectId, tpl.name || "Template Image", tpl.image_data || ""]
+             VALUES ${tplTuples.join(", ")}`,
+            tplParams
           );
         }
 
@@ -3806,6 +3903,7 @@ app.post("/api/admin/projects/:projectId/copy", async (req, res) => {
       });
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error copying project to another account in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
