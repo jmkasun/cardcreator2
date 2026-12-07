@@ -180,7 +180,7 @@ function handleKnownDbError(
 
 // In-memory LRU-like cache for binary project images to eliminate repeated DB reads
 const projectImageCache = new Map<string, { buffer: Buffer; contentType: string }>();
-const MAX_CACHED_PROJECT_IMAGES = 30;
+const MAX_CACHED_PROJECT_IMAGES = 15;
 
 function setCachedProjectImage(id: string, buffer: Buffer, contentType: string) {
   if (projectImageCache.size >= MAX_CACHED_PROJECT_IMAGES) {
@@ -191,7 +191,7 @@ function setCachedProjectImage(id: string, buffer: Buffer, contentType: string) 
 }
 
 const projectTemplateImageCache = new Map<string, { buffer: Buffer; contentType: string }>();
-const MAX_CACHED_TEMPLATE_IMAGES = 60;
+const MAX_CACHED_TEMPLATE_IMAGES = 25;
 
 function setCachedTemplateImage(id: string, buffer: Buffer, contentType: string) {
   if (projectTemplateImageCache.size >= MAX_CACHED_TEMPLATE_IMAGES) {
@@ -241,8 +241,20 @@ async function safeQuery(text: string, params: any[] = [], retriesValue = 2): Pr
   throw new Error("Maximum retries reached for safeQuery");
 }
 
-// In-memory cache for custom font binaries and font list in warm serverless instances
+// In-memory LRU-like cache for custom font binaries and font list in warm serverless instances
 const fontCache = new Map<string, { buffer: Buffer; contentType: string }>();
+const MAX_CACHED_FONTS = 25;
+
+function setCachedFont(name: string, buffer: Buffer, contentType: string) {
+  if (fontCache.has(name)) {
+    fontCache.delete(name);
+  } else if (fontCache.size >= MAX_CACHED_FONTS) {
+    const oldestKey = fontCache.keys().next().value;
+    if (oldestKey) fontCache.delete(oldestKey);
+  }
+  fontCache.set(name, { buffer, contentType });
+}
+
 const missingFontCache = new Map<string, number>();
 const MISSING_FONT_TTL_MS = 30000;
 let cachedDbFontNames: string[] | null = null;
@@ -333,6 +345,7 @@ async function initDb() {
               SELECT 1 FROM information_schema.columns
               WHERE table_name = 'font_app_project_templates' AND column_name = 'updated_at'
             )
+            AND to_regclass('public.idx_creations_time') IS NOT NULL
           ) AS ready
         `);
 
@@ -388,6 +401,7 @@ async function initDb() {
             ALTER TABLE font_app_image_creations ADD COLUMN IF NOT EXISTS username TEXT;
             CREATE INDEX IF NOT EXISTS idx_creations_image_time ON font_app_image_creations (image_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_creations_user_time ON font_app_image_creations (username, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_creations_time ON font_app_image_creations (created_at DESC);
 
             CREATE TABLE IF NOT EXISTS font_app_bulk_history (
               id TEXT PRIMARY KEY,
@@ -686,7 +700,7 @@ app.get(["/fonts/:name", "/api/fonts/file/:name"], async (req, res) => {
       const candidatePath = path.join(dir, name);
       if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
         const buffer = fs.readFileSync(candidatePath);
-        fontCache.set(name, { buffer, contentType: getFontContentType(name, buffer) });
+        setCachedFont(name, buffer, getFontContentType(name, buffer));
         return sendFontSuccess(buffer, name);
       }
     }
@@ -709,7 +723,7 @@ app.get(["/fonts/:name", "/api/fonts/file/:name"], async (req, res) => {
         matchingLocalFiles.sort((a, b) => fontExtPriority(a.file) - fontExtPriority(b.file));
         const best = matchingLocalFiles[0];
         const buffer = fs.readFileSync(best.fullPath);
-        fontCache.set(name, { buffer, contentType: getFontContentType(best.file, buffer) });
+        setCachedFont(name, buffer, getFontContentType(best.file, buffer));
         return sendFontSuccess(buffer, best.file);
       }
     }
@@ -726,7 +740,7 @@ app.get(["/fonts/:name", "/api/fonts/file/:name"], async (req, res) => {
           const fontData: Buffer = result.rows[0].data;
           const dbName: string = result.rows[0].name || name;
           missingFontCache.delete(name);
-          fontCache.set(name, { buffer: fontData, contentType: getFontContentType(dbName, fontData) });
+          setCachedFont(name, fontData, getFontContentType(dbName, fontData));
           return sendFontSuccess(fontData, dbName);
         }
 
@@ -744,7 +758,7 @@ app.get(["/fonts/:name", "/api/fonts/file/:name"], async (req, res) => {
           const fuzzyData: Buffer = fuzzyResult.rows[0].data;
           const dbName: string = fuzzyResult.rows[0].name || name;
           missingFontCache.delete(name);
-          fontCache.set(name, { buffer: fuzzyData, contentType: getFontContentType(dbName, fuzzyData) });
+          setCachedFont(name, fuzzyData, getFontContentType(dbName, fuzzyData));
           return sendFontSuccess(fuzzyData, dbName);
         }
         missingFontCache.set(name, Date.now() + MISSING_FONT_TTL_MS);
@@ -1497,25 +1511,22 @@ app.get("/api/images/:id", async (req, res) => {
 app.get("/api/images", async (req, res) => {
   try {
     const { username } = req.query;
+    if (!username) {
+      return res.json([]);
+    }
     
     if (HAS_POSTGRES) {
-      let query = `
+      const query = `
         SELECT id, username, layers, name, is_locked as "isLocked", created_at as "createdAt",
                COALESCE(image_updated_at, created_at) as "imageUpdatedAt",
                COALESCE(copies_count, 0) as "copiesCount",
                COALESCE(downloads_count, 0) as "downloadsCount",
                COALESCE(shares_count, 0) as "sharesCount" 
         FROM font_app_images
+        WHERE username = $1
+        ORDER BY created_at DESC
       `;
-      const params: any[] = [];
-      
-      if (username) {
-        query += " WHERE username = $1";
-        params.push(username);
-      }
-      query += " ORDER BY created_at DESC";
-      
-      const result = await runWithSchema(() => safeQuery(query, params));
+      const result = await runWithSchema(() => safeQuery(query, [username]));
       const mapped = result.rows.map(row => {
         const copies = Number(row.copiesCount || 0);
         const downloads = Number(row.downloadsCount || 0);
@@ -1841,7 +1852,8 @@ app.post("/api/bulk-history", async (req, res) => {
 
 app.get("/api/bulk-history", async (req, res) => {
   try {
-    const { projectId, username, date } = req.query;
+    const { projectId, username, date, limit } = req.query;
+    const rowLimit = Math.min(Math.max(1, parseInt(String(limit || "30"), 10) || 30), 100);
     if (HAS_POSTGRES) {
       let query = `
         SELECT id, project_id as "projectId", project_name as "projectName",
@@ -1861,10 +1873,16 @@ app.get("/api/bulk-history", async (req, res) => {
         query += ` AND username = $${params.length}`;
       }
       if (date && date !== 'all' && date !== 'undefined' && date !== 'null') {
-        params.push(String(date).trim());
-        query += ` AND (TO_CHAR(created_date, 'YYYY-MM-DD') = $${params.length}::TEXT OR TO_CHAR(created_at, 'YYYY-MM-DD') = $${params.length}::TEXT)`;
+        const cleanDate = String(date).trim();
+        params.push(cleanDate);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+          query += ` AND (created_date = $${params.length}::date OR (created_date IS NULL AND created_at >= $${params.length}::date AND created_at < ($${params.length}::date + INTERVAL '1 day')))`;
+        } else {
+          query += ` AND (TO_CHAR(created_date, 'YYYY-MM-DD') = $${params.length}::TEXT OR TO_CHAR(created_at, 'YYYY-MM-DD') = $${params.length}::TEXT)`;
+        }
       }
-      query += ` ORDER BY created_at DESC LIMIT 100`;
+      params.push(rowLimit);
+      query += ` ORDER BY created_at DESC LIMIT $${params.length}`;
 
       const result = await safeQuery(query, params);
       return res.json(result.rows);
@@ -2117,7 +2135,8 @@ app.get("/api/projects/:projectId/data-list", async (req, res) => {
       .map(s => s.trim())
       .filter(s => /^\d{2}-\d{2}$/.test(s));
 
-    if (dateLayerIds.length === 0) {
+    const hasExplicitDateLayerIds = typeof req.query.dateLayerIds === "string";
+    if (!hasExplicitDateLayerIds && dateLayerIds.length === 0) {
       if (HAS_POSTGRES) {
         const pRes = await safeQuery("SELECT layers FROM font_app_images WHERE id = $1", [projectId]);
         const pLayers = Array.isArray(pRes.rows[0]?.layers) ? pRes.rows[0].layers : [];
@@ -2195,28 +2214,49 @@ app.get("/api/projects/:projectId/data-list", async (req, res) => {
 
       // Fastest pure-SQL paging path when no date-column sort, grouping, or price summing is required
       if (isPaged && dateLayerIds.length === 0 && !groupByLayerId && priceLayerIds.length === 0) {
-        const statsParams = [...params];
-        let focusSelectSql = "NULL::int AS focus_rn";
+        let statsRow: any = {};
         if (focusId) {
-          statsParams.push(focusId);
-          focusSelectSql = `(SELECT rn::int FROM filtered WHERE id = $${statsParams.length} LIMIT 1) AS focus_rn`;
+          const statsParams = [...params, focusId];
+          const focusParamIdx = statsParams.length;
+          const statsRes = await safeQuery(
+            `WITH filtered AS (
+               SELECT id, sort_order, created_at,
+                      ROW_NUMBER() OVER (ORDER BY sort_order ASC, created_at ASC) - 1 AS rn
+               FROM font_app_project_data
+               WHERE ${whereSql}
+             )
+             SELECT
+               (SELECT COUNT(*)::int FROM font_app_project_data WHERE project_id = $1) AS total_count,
+               (SELECT COUNT(*)::int FROM filtered) AS matched_count,
+               (SELECT id FROM filtered ORDER BY sort_order DESC, created_at DESC LIMIT 1) AS latest_id,
+               (SELECT rn::int FROM filtered WHERE id = $${focusParamIdx} LIMIT 1) AS focus_rn`,
+            statsParams
+          );
+          statsRow = statsRes.rows[0] || {};
+        } else if (!useDateFilter && searchQ === "") {
+          // Avoid materializing CTE or running ROW_NUMBER() window sort when no focusId lookup is needed
+          const statsRes = await safeQuery(
+            `SELECT
+               c.total_count,
+               c.total_count AS matched_count,
+               (SELECT id FROM font_app_project_data WHERE project_id = $1 ORDER BY sort_order DESC, created_at DESC LIMIT 1) AS latest_id,
+               NULL::int AS focus_rn
+             FROM (SELECT COUNT(*)::int AS total_count FROM font_app_project_data WHERE project_id = $1) c`,
+            [projectId]
+          );
+          statsRow = statsRes.rows[0] || {};
+        } else {
+          const statsRes = await safeQuery(
+            `SELECT
+               (SELECT COUNT(*)::int FROM font_app_project_data WHERE project_id = $1) AS total_count,
+               (SELECT COUNT(*)::int FROM font_app_project_data WHERE ${whereSql}) AS matched_count,
+               (SELECT id FROM font_app_project_data WHERE ${whereSql} ORDER BY sort_order DESC, created_at DESC LIMIT 1) AS latest_id,
+               NULL::int AS focus_rn`,
+            params
+          );
+          statsRow = statsRes.rows[0] || {};
         }
-        const statsRes = await safeQuery(
-          `WITH filtered AS (
-             SELECT id, sort_order, created_at,
-                    ROW_NUMBER() OVER (ORDER BY sort_order ASC, created_at ASC) - 1 AS rn
-             FROM font_app_project_data
-             WHERE ${whereSql}
-           )
-           SELECT
-             (SELECT COUNT(*)::int FROM font_app_project_data WHERE project_id = $1) AS total_count,
-             (SELECT COUNT(*)::int FROM filtered) AS matched_count,
-             (SELECT id FROM filtered ORDER BY sort_order DESC, created_at DESC LIMIT 1) AS latest_id,
-             ${focusSelectSql}`,
-          statsParams
-        );
 
-        const statsRow = statsRes.rows[0] || {};
         const totalCount = Number(statsRow.total_count ?? 0);
         const matchedCount = Number(statsRow.matched_count ?? 0);
         const latestItemId = statsRow.latest_id ? String(statsRow.latest_id) : null;
@@ -3452,33 +3492,38 @@ app.get("/api/admin/creation-metrics", async (req, res) => {
       const pRes = await safeQuery(q, qParams);
       projectsRows = pRes.rows;
     } else {
-      // Date-filtered metrics using creation event logs
+      // Date-filtered metrics using pre-aggregated creation event logs (minimizes JOIN/GROUP BY memory)
       let q = `
+        WITH filtered_creations AS (
+          SELECT
+            image_id,
+            COUNT(*) FILTER (WHERE type = 'copy') as copies_count,
+            COUNT(*) FILTER (WHERE type = 'download') as downloads_count,
+            COUNT(*) FILTER (WHERE type = 'share') as shares_count,
+            COUNT(*) as creations_count
+          FROM font_app_image_creations
+          WHERE created_at >= $1 AND created_at <= $2
+          GROUP BY image_id
+        )
         SELECT 
           img.id,
           img.username,
           img.name,
           img.is_locked as "isLocked",
           img.created_at as "createdAt",
-          COUNT(c.id) FILTER (WHERE c.type = 'copy') as "copiesCount",
-          COUNT(c.id) FILTER (WHERE c.type = 'download') as "downloadsCount",
-          COUNT(c.id) FILTER (WHERE c.type = 'share') as "sharesCount",
-          COUNT(c.id) as "creationsCount"
+          COALESCE(fc.copies_count, 0) as "copiesCount",
+          COALESCE(fc.downloads_count, 0) as "downloadsCount",
+          COALESCE(fc.shares_count, 0) as "sharesCount",
+          COALESCE(fc.creations_count, 0) as "creationsCount"
         FROM font_app_images img
-        LEFT JOIN font_app_image_creations c 
-          ON c.image_id = img.id 
-          AND c.created_at >= $1 
-          AND c.created_at <= $2
+        LEFT JOIN filtered_creations fc ON fc.image_id = img.id
       `;
       const qParams: any[] = [start.toISOString(), end.toISOString()];
       if (username) {
         q += " WHERE img.username = $3";
         qParams.push(username);
       }
-      q += `
-        GROUP BY img.id, img.username, img.name, img.is_locked, img.created_at
-        ORDER BY "creationsCount" DESC, img.created_at DESC
-      `;
+      q += ` ORDER BY "creationsCount" DESC, img.created_at DESC`;
       const pRes = await safeQuery(q, qParams);
       projectsRows = pRes.rows;
     }

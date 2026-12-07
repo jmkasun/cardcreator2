@@ -1741,9 +1741,7 @@ export function ProjectDataListModal({
     const desc = resolveFilterDescriptor(opts.filterMode);
     const params = new URLSearchParams();
     params.set("mode", desc.kind === "all" ? "all" : desc.apiMode);
-    if (dateLayerIds.length > 0) {
-      params.set("dateLayerIds", dateLayerIds.join(","));
-    }
+    params.set("dateLayerIds", dateLayerIds.join(","));
     if (priceLayerIds.length > 0) {
       params.set("priceLayerIds", priceLayerIds.join(","));
     }
