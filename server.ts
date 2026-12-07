@@ -86,8 +86,8 @@ const pool =
     ssl: {
       rejectUnauthorized: false,
     },
-    max: 2,
-    idleTimeoutMillis: 2000,
+    max: 1,
+    idleTimeoutMillis: 1500,
     connectionTimeoutMillis: 8000,
     statement_timeout: 15000,
     lock_timeout: 4000,
@@ -968,70 +968,133 @@ app.get(["/fonts/:name", "/api/fonts/file/:name"], async (req, res) => {
       
       console.log(`Sync operation: op=${op}, action=${a}, target=${id}`);
 
-      await initDb();
-      const adminResult = await safeQuery("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER($1)", [op]);
-      const admin = adminResult.rows[0];
-      
-      if (!admin || admin.role !== "admin") {
-        return res.status(403).json({ success: false, message: "Unauthorized: Admin access required" });
-      }
-
-      if (a === 'l') { // list
-        const usersResult = await safeQuery("SELECT username, role FROM users");
-        return res.json({ success: true, users: usersResult.rows });
-      }
-
-      if (a === 'c') { // create
-        const checkResult = await safeQuery("SELECT * FROM users WHERE username = $1", [id]);
-        if (checkResult.rowCount && checkResult.rowCount > 0) {
-          return res.status(400).json({ success: false, message: "User already exists" });
+      if (HAS_POSTGRES) {
+        if (a === 'l') {
+          const usersResult = await runWithSchema(() =>
+            safeQuery(
+              `WITH requester AS (
+                 SELECT role FROM users WHERE LOWER(TRIM(username)) = LOWER($1) LIMIT 1
+               )
+               SELECT u.username, u.role, (SELECT role FROM requester) AS "requesterRole"
+               FROM users u
+               ORDER BY u.username ASC`,
+              [op]
+            )
+          );
+          const requesterRole = usersResult.rows[0]?.requesterRole;
+          if (requesterRole !== "admin") {
+            return res.status(403).json({ success: false, message: "Unauthorized: Admin access required" });
+          }
+          return res.json({
+            success: true,
+            users: usersResult.rows.map((r: any) => ({ username: r.username, role: r.role })),
+          });
         }
-        await safeQuery(
-          "INSERT INTO users (username, password, role) VALUES ($1, $2, $3)",
-          [id, c, t || "user"]
+
+        const adminResult = await runWithSchema(() =>
+          safeQuery("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER($1)", [op])
         );
-        console.log(`User created: ${id}`);
-        return res.json({ success: true });
-      }
-
-      if (a === 'u') { // update
-        const updateFields = [];
-        const values = [];
-        let paramIndex = 1;
-
-        if (c) {
-          updateFields.push(`password = $${paramIndex++}`);
-          values.push(c);
-        }
-        if (t) {
-          updateFields.push(`role = $${paramIndex++}`);
-          values.push(t);
+        const admin = adminResult.rows[0];
+        
+        if (!admin || admin.role !== "admin") {
+          return res.status(403).json({ success: false, message: "Unauthorized: Admin access required" });
         }
 
-        if (updateFields.length === 0) {
-          return res.status(400).json({ success: false, message: "No fields to update" });
+        if (a === 'c') { // create
+          const checkResult = await safeQuery("SELECT * FROM users WHERE username = $1", [id]);
+          if (checkResult.rowCount && checkResult.rowCount > 0) {
+            return res.status(400).json({ success: false, message: "User already exists" });
+          }
+          await safeQuery(
+            "INSERT INTO users (username, password, role) VALUES ($1, $2, $3)",
+            [id, c, t || "user"]
+          );
+          console.log(`User created: ${id}`);
+          return res.json({ success: true });
         }
 
-        values.push(id);
-        await safeQuery(
-          `UPDATE users SET ${updateFields.join(", ")} WHERE username = $${paramIndex}`,
-          values
+        if (a === 'u') { // update
+          const updateFields = [];
+          const values = [];
+          let paramIndex = 1;
+
+          if (c) {
+            updateFields.push(`password = $${paramIndex++}`);
+            values.push(c);
+          }
+          if (t) {
+            updateFields.push(`role = $${paramIndex++}`);
+            values.push(t);
+          }
+
+          if (updateFields.length === 0) {
+            return res.status(400).json({ success: false, message: "No fields to update" });
+          }
+
+          values.push(id);
+          await safeQuery(
+            `UPDATE users SET ${updateFields.join(", ")} WHERE username = $${paramIndex}`,
+            values
+          );
+          console.log(`User updated: ${id}`);
+          return res.json({ success: true });
+        }
+
+        if (a === 'd') { // delete
+          if (id === "admin") {
+            return res.status(400).json({ success: false, message: "Cannot delete default admin" });
+          }
+          await safeQuery("DELETE FROM users WHERE username = $1", [id]);
+          console.log(`User deleted: ${id}`);
+          return res.json({ success: true });
+        }
+      } else {
+        ensureFallbackDataFile();
+        const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+        const admin = (data.users || []).find(
+          (u: any) => String(u.username || "").trim().toLowerCase() === op.toLowerCase()
         );
-        console.log(`User updated: ${id}`);
-        return res.json({ success: true });
-      }
-
-      if (a === 'd') { // delete
-        if (id === "admin") {
-          return res.status(400).json({ success: false, message: "Cannot delete default admin" });
+        if (!admin || admin.role !== "admin") {
+          return res.status(403).json({ success: false, message: "Unauthorized: Admin access required" });
         }
-        await safeQuery("DELETE FROM users WHERE username = $1", [id]);
-        console.log(`User deleted: ${id}`);
-        return res.json({ success: true });
+        if (a === 'l') {
+          const users = (data.users || []).map((u: any) => ({
+            username: u.username,
+            role: u.role || (u.username === 'admin' ? 'admin' : 'user'),
+          }));
+          return res.json({ success: true, users });
+        }
+        if (a === 'c') {
+          if ((data.users || []).find((u: any) => u.username === id)) {
+            return res.status(400).json({ success: false, message: "User already exists" });
+          }
+          data.users.push({ username: id, password: c, role: t || "user" });
+          fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+          return res.json({ success: true });
+        }
+        if (a === 'u') {
+          const userIndex = (data.users || []).findIndex((u: any) => u.username === id);
+          if (userIndex === -1) {
+            return res.status(404).json({ success: false, message: "User not found" });
+          }
+          if (c) data.users[userIndex].password = c;
+          if (t) data.users[userIndex].role = t;
+          fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+          return res.json({ success: true });
+        }
+        if (a === 'd') {
+          if (id === "admin") {
+            return res.status(400).json({ success: false, message: "Cannot delete default admin" });
+          }
+          data.users = (data.users || []).filter((u: any) => u.username !== id);
+          fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+          return res.json({ success: true });
+        }
       }
 
       res.status(400).json({ success: false, message: "Invalid action" });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Sync error details:", err instanceof Error ? err.message : String(err));
       res.status(500).json({ success: false, message: "Internal server error: Sync operation failed" });
     }
@@ -1760,6 +1823,7 @@ cachedLocalFontFiles = null;
       }
       res.json({ success: true, id: recordId });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error saving bulk history:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -1815,6 +1879,7 @@ cachedLocalFontFiles = null;
         return res.json(list);
       }
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error fetching bulk history:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -1866,6 +1931,7 @@ cachedLocalFontFiles = null;
         return res.json(Object.values(dateMap).sort((a, b) => b.date.localeCompare(a.date)));
       }
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error fetching bulk history dates:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -1887,6 +1953,7 @@ cachedLocalFontFiles = null;
       }
       res.json({ success: true });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error deleting bulk history item:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -2846,6 +2913,7 @@ cachedLocalFontFiles = null;
         imageUrl: `/api/images/${encodeURIComponent(projectId)}/image?v=${ver}`,
       });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error updating project default image:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -2891,6 +2959,7 @@ cachedLocalFontFiles = null;
         return res.json({ success: true, templates });
       }
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error fetching project templates:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -3129,6 +3198,7 @@ cachedLocalFontFiles = null;
       projectTemplateImageCache.delete(tplId);
       return res.json({ success: true });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error deleting project template:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -3236,6 +3306,7 @@ cachedLocalFontFiles = null;
       }
       res.json({ success: true });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error bulk deleting project data items:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -3349,6 +3420,7 @@ cachedLocalFontFiles = null;
 
       res.status(404).json({ success: false, message: "Not implemented" });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error fetching metrics:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }
@@ -3390,7 +3462,7 @@ cachedLocalFontFiles = null;
         usersParams.push(username);
       }
       usersQuery += " ORDER BY username ASC";
-      const usersRes = await safeQuery(usersQuery, usersParams);
+      const usersRes = await runWithSchema(() => safeQuery(usersQuery, usersParams));
 
       // 2. Fetch Projects and their Metrics
       let projectsRows: any[] = [];
@@ -3530,6 +3602,7 @@ cachedLocalFontFiles = null;
         users: userResults
       });
     } catch (err) {
+      if (handleKnownDbError(res, err)) return;
       console.error("Error fetching admin creation metrics:", err);
       res.status(500).json({ success: false, message: "Internal server error" });
     }

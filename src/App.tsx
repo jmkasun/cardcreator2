@@ -1326,31 +1326,48 @@ export default function App() {
     }
   };
 
+  const adminUsersFetchPromiseRef = useRef<Promise<void> | null>(null);
+  const adminMetricsFetchPromiseRef = useRef<Promise<void> | null>(null);
+
   const fetchAllUsers = async () => {
     if (!user || user.role !== 'admin') return;
-    try {
-      const res = await fetch(`/api/v1/update`, {
-        method: "POST",
-        headers: { 
-          "Content-Type": "application/json",
-          'x-sync-auth': btoa(user.username) 
-        },
-        body: JSON.stringify({ a: 'l' })
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        console.error(`Fetch users failed with status ${res.status}:`, text);
-        throw new Error(`Server returned ${res.status}`);
-      }
-      const data = await res.json();
-      if (data.success) {
-        setAllUsers(data.users);
-      } else {
-        console.error("Fetch users failed:", data.message);
-      }
-    } catch (err) {
-      console.error("Failed to fetch users", err);
+    if (adminUsersFetchPromiseRef.current) {
+      return adminUsersFetchPromiseRef.current;
     }
+
+    const task = (async () => {
+      try {
+        const res = await fetch(`/api/v1/update`, {
+          method: "POST",
+          headers: { 
+            "Content-Type": "application/json",
+            'x-sync-auth': btoa(user.username) 
+          },
+          body: JSON.stringify({ a: 'l' })
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          const msg = data?.message || (res.status === 503
+            ? "Database is temporarily busy. Please try again in a moment."
+            : `Failed to load users (${res.status})`);
+          console.warn(`Fetch users unavailable (${res.status}):`, msg);
+          setNotification({ message: msg, type: 'error' });
+          return;
+        }
+        if (data?.success) {
+          setAllUsers(data.users);
+        } else {
+          console.warn("Fetch users failed:", data?.message);
+        }
+      } catch (err) {
+        console.warn("Failed to fetch users", err);
+      } finally {
+        adminUsersFetchPromiseRef.current = null;
+      }
+    })();
+
+    adminUsersFetchPromiseRef.current = task;
+    return task;
   };
 
   const handleUpdateUser = async (e: React.FormEvent) => {
@@ -1502,36 +1519,58 @@ export default function App() {
     userFilter = adminMetricsUserFilter
   ) => {
     if (!user || user.role !== 'admin') return;
-    setIsAdminMetricsLoading(true);
-    try {
-      let url = `/api/admin/creation-metrics?range=${range}`;
-      if (range === 'custom') {
-        if (start) url += `&startDate=${encodeURIComponent(start + 'T00:00:00.000')}`;
-        if (end) url += `&endDate=${encodeURIComponent(end + 'T23:59:59.999')}`;
-      }
-      if (userFilter) {
-        url += `&username=${encodeURIComponent(userFilter)}`;
-      }
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
+    if (adminMetricsFetchPromiseRef.current) {
+      return adminMetricsFetchPromiseRef.current;
+    }
+
+    const task = (async () => {
+      setIsAdminMetricsLoading(true);
+      try {
+        let url = `/api/admin/creation-metrics?range=${range}`;
+        if (range === 'custom') {
+          if (start) url += `&startDate=${encodeURIComponent(start + 'T00:00:00.000')}`;
+          if (end) url += `&endDate=${encodeURIComponent(end + 'T23:59:59.999')}`;
+        }
+        if (userFilter) {
+          url += `&username=${encodeURIComponent(userFilter)}`;
+        }
+        const res = await fetch(url);
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          const msg = data?.message || (res.status === 503
+            ? "Database is temporarily busy. Please try again in a moment."
+            : `Failed to load metrics (${res.status})`);
+          console.warn(`Fetch admin metrics unavailable (${res.status}):`, msg);
+          setNotification({ message: msg, type: 'error' });
+          return;
+        }
+        if (data?.success) {
           setAdminMetricsData(data);
         }
+      } catch (err) {
+        console.warn("Failed to fetch admin creation metrics", err);
+      } finally {
+        setIsAdminMetricsLoading(false);
+        adminMetricsFetchPromiseRef.current = null;
       }
-    } catch (err) {
-      console.error("Failed to fetch admin creation metrics", err);
-    } finally {
-      setIsAdminMetricsLoading(false);
-    }
+    })();
+
+    adminMetricsFetchPromiseRef.current = task;
+    return task;
   };
 
   useEffect(() => {
-    if (showUserManagementModal && user?.role === 'admin') {
-      if (adminMetricsRange !== 'custom') {
-        fetchAdminCreationMetrics(adminMetricsRange, '', '', adminMetricsUserFilter);
+    if (!showUserManagementModal || user?.role !== 'admin') return;
+    let cancelled = false;
+    (async () => {
+      await fetchAllUsers();
+      if (!cancelled && adminMetricsRange !== 'custom') {
+        await fetchAdminCreationMetrics(adminMetricsRange, '', '', adminMetricsUserFilter);
       }
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [showUserManagementModal, adminMetricsRange, adminMetricsUserFilter]);
 
   const saveProject = async () => {
@@ -4093,8 +4132,6 @@ export default function App() {
                             onClick={() => {
                               setShowUserMenu(false);
                               setUserManagementTab('users');
-                              fetchAllUsers();
-                              fetchAdminCreationMetrics();
                               setShowUserManagementModal(true);
                             }}
                             className="w-full flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white rounded-lg transition-colors"
@@ -4106,8 +4143,6 @@ export default function App() {
                             onClick={() => {
                               setShowUserMenu(false);
                               setUserManagementTab('metrics');
-                              fetchAllUsers();
-                              fetchAdminCreationMetrics();
                               setShowUserManagementModal(true);
                             }}
                             className="w-full flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white rounded-lg transition-colors"

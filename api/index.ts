@@ -942,21 +942,39 @@ app.post("/api/v1/update", async (req, res) => {
       return res.status(403).json({ success: false, message: "Unauthorized" });
     }
 
-    const op = Buffer.from(authHeader, 'base64').toString('utf-8');
+    const op = Buffer.from(authHeader, 'base64').toString('utf-8').trim();
     const { a, id, c, t } = req.body;
     
     if (process.env.DATABASE_URL) {
-      await initDb();
-      const adminResult = await safeQuery("SELECT * FROM users WHERE username = $1", [op]);
+      if (a === 'l') {
+        const usersResult = await runWithSchema(() =>
+          safeQuery(
+            `WITH requester AS (
+               SELECT role FROM users WHERE LOWER(TRIM(username)) = LOWER($1) LIMIT 1
+             )
+             SELECT u.username, u.role, (SELECT role FROM requester) AS "requesterRole"
+             FROM users u
+             ORDER BY u.username ASC`,
+            [op]
+          )
+        );
+        const requesterRole = usersResult.rows[0]?.requesterRole;
+        if (requesterRole !== "admin") {
+          return res.status(403).json({ success: false, message: "Unauthorized" });
+        }
+        return res.json({
+          success: true,
+          users: usersResult.rows.map((r: any) => ({ username: r.username, role: r.role })),
+        });
+      }
+
+      const adminResult = await runWithSchema(() =>
+        safeQuery("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER($1)", [op])
+      );
       const admin = adminResult.rows[0];
       
       if (!admin || admin.role !== "admin") {
         return res.status(403).json({ success: false, message: "Unauthorized" });
-      }
-
-      if (a === 'l') { // list
-        const usersResult = await safeQuery("SELECT username, role FROM users");
-        return res.json({ success: true, users: usersResult.rows });
       }
 
       if (a === 'c') { // create
@@ -1006,7 +1024,7 @@ app.post("/api/v1/update", async (req, res) => {
       }
     } else {
       const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
-      const admin = data.users.find((u: any) => u.username === op);
+      const admin = data.users.find((u: any) => String(u.username || "").trim().toLowerCase() === op.toLowerCase());
       
       if (!admin || admin.role !== "admin") {
         return res.status(403).json({ success: false, message: "Unauthorized" });
@@ -1052,6 +1070,7 @@ app.post("/api/v1/update", async (req, res) => {
 
     res.status(400).json({ success: false, message: "Invalid action" });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Sync error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1084,6 +1103,7 @@ app.post("/api/change-password", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Change password error:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1845,6 +1865,7 @@ app.post("/api/bulk-history", async (req, res) => {
     }
     res.json({ success: true, id: recordId });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error saving bulk history in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1898,6 +1919,7 @@ app.get("/api/bulk-history", async (req, res) => {
       return res.json(list);
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching bulk history in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1947,6 +1969,7 @@ app.get("/api/bulk-history/dates", async (req, res) => {
       return res.json(Object.values(dateMap).sort((a, b) => b.date.localeCompare(a.date)));
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching bulk history dates in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -1966,6 +1989,7 @@ app.delete("/api/bulk-history/:id", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error deleting bulk history item in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -2919,6 +2943,7 @@ app.put("/api/projects/:projectId/default-image", async (req, res) => {
       imageUrl: `/api/images/${encodeURIComponent(projectId)}/image?v=${ver}`,
     });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error updating project default image in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -2965,6 +2990,7 @@ app.get("/api/projects/:projectId/templates", async (req, res) => {
       return res.json({ success: true, templates });
     }
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching project templates in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -3204,6 +3230,7 @@ app.delete("/api/projects/:projectId/templates/:tplId", async (req, res) => {
     projectTemplateImageCache.delete(tplId);
     return res.json({ success: true });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error deleting project template in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -3308,6 +3335,7 @@ app.post("/api/projects/:projectId/data-list/bulk-delete", async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error bulk deleting project data items in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -3422,6 +3450,7 @@ app.get("/api/images/:id/metrics", async (req, res) => {
 
     res.status(404).json({ success: false, message: "Not implemented" });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching metrics in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
@@ -3453,7 +3482,6 @@ app.get("/api/admin/creation-metrics", async (req, res) => {
       });
     }
 
-    await initDb();
     const { start, end } = parseDateRange(range, startDate, endDate);
 
     // 1. Fetch Users
@@ -3464,7 +3492,7 @@ app.get("/api/admin/creation-metrics", async (req, res) => {
       usersParams.push(username);
     }
     usersQuery += " ORDER BY username ASC";
-    const usersRes = await safeQuery(usersQuery, usersParams);
+    const usersRes = await runWithSchema(() => safeQuery(usersQuery, usersParams));
 
     // 2. Fetch Projects and their Metrics
     let projectsRows: any[] = [];
@@ -3604,6 +3632,7 @@ app.get("/api/admin/creation-metrics", async (req, res) => {
       users: userResults
     });
   } catch (err) {
+    if (handleKnownDbError(res, err)) return;
     console.error("Error fetching admin creation metrics in api/index.ts:", err);
     res.status(500).json({ success: false, message: "Internal server error" });
   }
