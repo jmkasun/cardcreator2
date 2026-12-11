@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
 import { useDropzone } from "react-dropzone";
-import { Upload, Type, Download, LogOut, Plus, Minus, Trash2, Settings, Image as ImageIcon, Type as FontIcon, Save, AlignLeft, AlignCenter, AlignRight, Bold, Italic, Underline, Calendar, UserCircle, Shield, Key, Users, ChevronDown, ChevronUp, RefreshCw, UserPlus, UserMinus, Edit2, Share2, MessageCircle, Menu, X, Check, Lock, Unlock, FileUp, FileDown, Copy, Undo2, List, Eye, EyeOff, Tag, Move, Hash, ListOrdered, Coins, Loader2, Sparkles, BarChart3, MoreVertical, Database, Search, ArrowRightLeft } from "lucide-react";
+import { Upload, Type, Download, LogOut, Plus, Minus, Trash2, Settings, Image as ImageIcon, Type as FontIcon, Save, AlignLeft, AlignCenter, AlignRight, Bold, Italic, Underline, Calendar, UserCircle, Shield, Key, Users, ChevronDown, ChevronUp, RefreshCw, UserPlus, UserMinus, Edit2, Share2, MessageCircle, Menu, X, Check, Lock, Unlock, FileUp, FileDown, Copy, Undo2, List, Eye, EyeOff, Tag, Move, Hash, ListOrdered, Coins, Loader2, Sparkles, BarChart3, MoreVertical, Database, Search, ArrowRightLeft, Magnet, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal, AlignHorizontalSpaceBetween, AlignVerticalSpaceBetween, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Crosshair } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { motion, AnimatePresence } from "motion/react";
 import { convertNumberToSinhala, numberToSinhalaWords, formatNumberForCanvas, isUnicodeFont } from "./utils/sinhalaConverter";
@@ -306,6 +306,9 @@ export default function App() {
   const [image, setImage] = useState<string | null>(null);
   const [layers, setLayers] = useState<TextLayer[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const isMultiSelectChangeRef = useRef(false);
   const lastSavedLayersRef = useRef<string>("");
   const [fonts, setFonts] = useState<Font[]>([]);
   const [isFontLoading, setIsFontLoading] = useState(false);
@@ -410,9 +413,46 @@ export default function App() {
   const mainContainerRef = useRef<HTMLElement>(null);
   const isDraggingRef = useRef(false);
   const dragStartPos = useRef({ x: 0, y: 0 });
-  const dragTargetRef = useRef<'layer' | 'line-p1' | 'line-p2' | 'line-move' | null>(null);
+  const dragTargetRef = useRef<'layer' | 'marquee' | 'line-p1' | 'line-p2' | 'line-move' | null>(null);
   const lineDragStartRef = useRef<{ x1: number; y1: number; x2: number; y2: number; mouseX: number; mouseY: number }>({ x1: 0, y1: 0, x2: 0, y2: 0, mouseX: 0, mouseY: 0 });
+  const multiDragStartRef = useRef<{
+    mouseX: number;
+    mouseY: number;
+    anchorLayerId: string;
+    anchorInitial: { x: number; y: number; left: number; centerX: number; right: number; top: number; bottom: number };
+    initialPositions: Record<string, { x: number; y: number }>;
+  } | null>(null);
+  const dragSnapTargetsRef = useRef<{
+    x: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }>;
+    y: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }>;
+  }>({ x: [], y: [] });
+  const activeGuidesRef = useRef<{
+    vertical: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }>;
+    horizontal: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }>;
+  }>({ vertical: [], horizontal: [] });
+  const marqueeRef = useRef<{ startX: number; startY: number; endX: number; endY: number } | null>(null);
   const isExportingRef = useRef(false);
+
+  // Keep selectedLayerIds synchronized with single-selection calls and valid layer IDs
+  useEffect(() => {
+    if (isMultiSelectChangeRef.current) {
+      isMultiSelectChangeRef.current = false;
+      return;
+    }
+    if (!selectedLayerId) {
+      setSelectedLayerIds(prev => (prev.length === 0 ? prev : []));
+    } else {
+      setSelectedLayerIds([selectedLayerId]);
+    }
+  }, [selectedLayerId]);
+
+  useEffect(() => {
+    const validIds = new Set(layers.map(l => l.id));
+    setSelectedLayerIds(prev => {
+      const next = prev.filter(id => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [layers]);
 
   useEffect(() => {
     if (notification) {
@@ -3385,6 +3425,124 @@ export default function App() {
         }
       }
     }
+
+    // Draw editor selection frames, marquee box, and smart snap alignment guides
+    const activeProject = projects.find(p => p.id === currentProjectId);
+    const isLockedProject = Boolean(activeProject?.isLocked);
+    if (!isPreviewMode && !forExport && !isLockedProject) {
+      const activeIds = selectedLayerIds.length > 0 ? selectedLayerIds : (selectedLayerId ? [selectedLayerId] : []);
+      const showSelectionFrames = activeIds.length > 1 || isDraggingRef.current;
+
+      if (showSelectionFrames && activeIds.length > 0) {
+        ctx.save();
+        for (const selId of activeIds) {
+          const selLayer = layers.find(l => l.id === selId);
+          if (!selLayer || selLayer.visible === false) continue;
+          const b = getLayerBoundsPct(ctx, canvas.width, canvas.height, selLayer);
+          const bx = (b.left / 100) * canvas.width - 4;
+          const by = (b.top / 100) * canvas.height - 3;
+          const bw = Math.max(12, ((b.right - b.left) / 100) * canvas.width + 8);
+          const bh = Math.max(12, ((b.bottom - b.top) / 100) * canvas.height + 6);
+
+          ctx.strokeStyle = selId === selectedLayerId ? '#3b82f6' : '#60a5fa';
+          ctx.lineWidth = Math.max(1.5, 1.8 * (canvas.width / 1000));
+          ctx.setLineDash([Math.max(4, 6 * (canvas.width / 1000)), Math.max(3, 4 * (canvas.width / 1000))]);
+          ctx.strokeRect(bx, by, bw, bh);
+
+          // Corner handles for multi-selection clarity
+          if (activeIds.length > 1) {
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#ffffff';
+            const hs = Math.max(4, 5 * (canvas.width / 1000));
+            for (const [cx, cy] of [[bx, by], [bx + bw, by], [bx, by + bh], [bx + bw, by + bh]]) {
+              ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs);
+              ctx.strokeRect(cx - hs / 2, cy - hs / 2, hs, hs);
+            }
+          }
+        }
+        ctx.restore();
+      }
+
+      // Smart snap guide lines
+      const guides = activeGuidesRef.current;
+      if (guides.vertical.length > 0 || guides.horizontal.length > 0) {
+        ctx.save();
+        const lineW = Math.max(1.2, 1.5 * (canvas.width / 1000));
+        ctx.lineWidth = lineW;
+
+        for (const vg of guides.vertical) {
+          const gx = (vg.pct / 100) * canvas.width;
+          ctx.strokeStyle = vg.kind === 'canvas' ? '#06b6d4' : '#f43f5e';
+          ctx.setLineDash(vg.kind === 'canvas' ? [Math.max(5, 7 * (canvas.width / 1000)), Math.max(3, 5 * (canvas.width / 1000))] : []);
+          ctx.beginPath();
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, canvas.height);
+          ctx.stroke();
+
+          // Small coordinate tag near top edge
+          const badgeText = vg.kind === 'canvas' ? 'Center X' : `X ${vg.pct.toFixed(1)}%`;
+          const fs = Math.max(11, Math.round(13 * (canvas.width / 1000)));
+          ctx.font = `600 ${fs}px sans-serif`;
+          const tw = ctx.measureText(badgeText).width;
+          const padX = Math.max(4, 5 * (canvas.width / 1000));
+          const boxW = tw + padX * 2;
+          const boxH = fs + padX * 1.4;
+          const boxX = Math.min(canvas.width - boxW - 4, Math.max(4, gx - boxW / 2));
+          ctx.fillStyle = vg.kind === 'canvas' ? '#0891b2' : '#e11d48';
+          ctx.fillRect(boxX, 6, boxW, boxH);
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, boxX + boxW / 2, 6 + boxH / 2);
+        }
+
+        for (const hg of guides.horizontal) {
+          const gy = (hg.pct / 100) * canvas.height;
+          ctx.strokeStyle = hg.kind === 'canvas' ? '#06b6d4' : '#f43f5e';
+          ctx.setLineDash(hg.kind === 'canvas' ? [Math.max(5, 7 * (canvas.width / 1000)), Math.max(3, 5 * (canvas.width / 1000))] : []);
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(canvas.width, gy);
+          ctx.stroke();
+
+          // Small coordinate tag near left edge
+          const badgeText = hg.kind === 'canvas' ? 'Center Y' : `Y ${hg.pct.toFixed(1)}%`;
+          const fs = Math.max(11, Math.round(13 * (canvas.width / 1000)));
+          ctx.font = `600 ${fs}px sans-serif`;
+          const tw = ctx.measureText(badgeText).width;
+          const padX = Math.max(4, 5 * (canvas.width / 1000));
+          const boxW = tw + padX * 2;
+          const boxH = fs + padX * 1.4;
+          const boxY = Math.min(canvas.height - boxH - 4, Math.max(4, gy - boxH / 2));
+          ctx.fillStyle = hg.kind === 'canvas' ? '#0891b2' : '#e11d48';
+          ctx.fillRect(6, boxY, boxW, boxH);
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, 6 + boxW / 2, boxY + boxH / 2);
+        }
+        ctx.restore();
+      }
+
+      // Marquee box selection overlay
+      if (marqueeRef.current) {
+        const mq = marqueeRef.current;
+        const rx = Math.min(mq.startX, mq.endX);
+        const ry = Math.min(mq.startY, mq.endY);
+        const rw = Math.abs(mq.endX - mq.startX);
+        const rh = Math.abs(mq.endY - mq.startY);
+        if (rw > 2 || rh > 2) {
+          ctx.save();
+          ctx.fillStyle = 'rgba(59, 130, 246, 0.14)';
+          ctx.strokeStyle = '#3b82f6';
+          ctx.lineWidth = Math.max(1.5, 1.8 * (canvas.width / 1000));
+          ctx.setLineDash([Math.max(4, 6 * (canvas.width / 1000)), Math.max(3, 4 * (canvas.width / 1000))]);
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.restore();
+        }
+      }
+    }
   };
 
   const drawCanvas = () => {
@@ -3401,7 +3559,7 @@ export default function App() {
 
   useEffect(() => {
     drawCanvas();
-  }, [image, layers, fonts, fontsLoadedTick, selectedLayerId, isPreviewMode]);
+  }, [image, layers, fonts, fontsLoadedTick, selectedLayerId, selectedLayerIds, isPreviewMode]);
 
   // Auto-save effect (persists layer edits, including text content values on both unlocked and locked projects)
   useEffect(() => {
@@ -3420,6 +3578,119 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [layers, image, currentProjectId, projects]);
 
+  const getLayerBoundsPct = (
+    ctx: CanvasRenderingContext2D,
+    canvasWidth: number,
+    canvasHeight: number,
+    layer: TextLayer
+  ) => {
+    let displayText = layer.text || layer.name || "Text Layer";
+    if (layer.type === 'number') {
+      const linkedLabel = layers.find(l => l.linkedNumberId === layer.id);
+      const effectiveMode = linkedLabel?.numberFontMode || layer.numberFontMode;
+      displayText = formatNumberForCanvas(layer.text, layer.numberSuffix, layer.fontFamily, effectiveMode) || layer.name || "Price";
+    } else if (layer.isListLabel && layer.linkedListId) {
+      const parentList = layers.find(l => l.id === layer.linkedListId);
+      if (parentList) {
+        const optIndex = parentList.options ? parentList.options.indexOf(parentList.text) : -1;
+        if (optIndex >= 0 && parentList.optionLabels && parentList.optionLabels[optIndex] !== undefined && parentList.optionLabels[optIndex] !== "") {
+          displayText = parentList.optionLabels[optIndex];
+        } else if (layer.text) {
+          displayText = layer.text;
+        }
+      }
+    } else if (layer.isNumberLabel && layer.linkedNumberId) {
+      const parentNumber = layers.find(l => l.id === layer.linkedNumberId);
+      if (parentNumber) {
+        const mode = parentNumber.numberFontMode || layer.numberFontMode || 'fm';
+        displayText = convertNumberToSinhala(parentNumber.text, mode) || layer.text || "";
+      }
+    }
+
+    const matchedHitFont = fonts.find(
+      f => f.name === layer.fontFamily || normalizeFontLookup(f.name) === normalizeFontLookup(layer.fontFamily)
+    );
+    const hitFallback = matchedHitFont && matchedHitFont.name !== layer.fontFamily ? matchedHitFont.name : undefined;
+    ctx.font = buildCanvasFontSpec(layer.fontSize, layer.fontFamily, layer.isBold, layer.isItalic, true, hitFallback);
+
+    let width = 0;
+    let lineCount = 1;
+    let effectiveFs = Math.max(8, layer.fontSize);
+
+    if (layer.type === 'date') {
+      const resolvedDate = resolveDateDisplay(layer, displayText);
+      if (resolvedDate.isSinhalaDate) {
+        const monthFontSize = (layer.sinhalaMonthFontSize || layer.fontSize) * (canvasWidth / 1000);
+        const monthFontStr = buildCanvasFontSpec(monthFontSize, layer.fontFamily, layer.isBold, layer.isItalic, true, hitFallback);
+        const origFont = ctx.font;
+        const parts = getSinhalaDateParts(resolvedDate.yearStr, resolvedDate.monthStr, resolvedDate.dayStr);
+        width = parts.reduce((sum, p) => {
+          ctx.font = p.isMonth ? monthFontStr : origFont;
+          return sum + ctx.measureText(p.text).width;
+        }, 0);
+        ctx.font = origFont;
+      } else {
+        displayText = resolvedDate.displayText;
+        width = ctx.measureText(displayText).width;
+      }
+    } else if ((layer.text || "").trim() !== "") {
+      const layout = computeLayerTextLayout(ctx, canvasWidth, layer, displayText, effectiveFs, hitFallback, fonts, 1);
+      effectiveFs = layout.effectiveFontSize;
+      lineCount = layout.lines.length;
+      ctx.font = buildCanvasFontSpec(effectiveFs, layer.fontFamily, layer.isBold, layer.isItalic, true, hitFallback);
+      width = layout.lines.reduce((maxW, ln) => Math.max(maxW, ctx.measureText(ln).width), 0);
+    } else {
+      width = ctx.measureText(displayText).width;
+    }
+
+    const xPx = (layer.x / 100) * canvasWidth;
+    const yPx = (layer.y / 100) * canvasHeight;
+    const align = layer.textAlign || 'center';
+
+    let startX = xPx - width / 2;
+    if (align === 'left') startX = xPx;
+    if (align === 'right') startX = xPx - width;
+
+    let endX = startX + width;
+    if (layer.hasSuffixList && layer.selectedSuffix) {
+      const prevFont = ctx.font;
+      const sufFamily = layer.suffixFontFamily || layer.fontFamily;
+      const matchedHitSuf = fonts.find(
+        f => f.name === sufFamily || normalizeFontLookup(f.name) === normalizeFontLookup(sufFamily)
+      );
+      const sufHitFallback = matchedHitSuf && matchedHitSuf.name !== sufFamily ? matchedHitSuf.name : undefined;
+      ctx.font = buildCanvasFontSpec(layer.suffixFontSize || effectiveFs, sufFamily, layer.isBold, layer.isItalic, true, sufHitFallback);
+      const sufMetrics = ctx.measureText(layer.selectedSuffix);
+      const gap = layer.suffixGap !== undefined ? layer.suffixGap : 4;
+      endX += gap + sufMetrics.width;
+      ctx.font = prevFont;
+    }
+
+    const lineGapPx = effectiveFs * (layer.wrapLineHeight || 1.35);
+    const startY = yPx - effectiveFs / 2;
+    const endY = yPx + effectiveFs / 2 + Math.max(0, lineCount - 1) * lineGapPx;
+
+    const leftPct = (startX / canvasWidth) * 100;
+    const rightPct = (endX / canvasWidth) * 100;
+    const topPct = (startY / canvasHeight) * 100;
+    const bottomPct = (endY / canvasHeight) * 100;
+
+    return {
+      left: leftPct,
+      centerX: (leftPct + rightPct) / 2,
+      right: rightPct,
+      top: topPct,
+      middleY: layer.y,
+      bottom: bottomPct,
+      widthPct: Math.max(0.5, rightPct - leftPct),
+      heightPct: Math.max(0.5, bottomPct - topPct),
+      startXPx: startX,
+      endXPx: endX,
+      startYPx: startY,
+      endYPx: endY,
+    };
+  };
+
   const getLayerAtPosition = (mouseX: number, mouseY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -3428,80 +3699,187 @@ export default function App() {
 
     return [...layers].reverse().find((layer) => {
       if (layer.visible === false) return false;
-      let displayText = layer.text || layer.name || "Text Layer";
-      if (layer.type === 'number') {
-        const linkedLabel = layers.find(l => l.linkedNumberId === layer.id);
-        const effectiveMode = linkedLabel?.numberFontMode || layer.numberFontMode;
-        displayText = formatNumberForCanvas(layer.text, layer.numberSuffix, layer.fontFamily, effectiveMode) || layer.name || "Price";
-      } else if (layer.isListLabel && layer.linkedListId) {
-        const parentList = layers.find(l => l.id === layer.linkedListId);
-        if (parentList) {
-          const optIndex = parentList.options ? parentList.options.indexOf(parentList.text) : -1;
-          if (optIndex >= 0 && parentList.optionLabels && parentList.optionLabels[optIndex] !== undefined && parentList.optionLabels[optIndex] !== "") {
-            displayText = parentList.optionLabels[optIndex];
-          } else if (layer.text) {
-            displayText = layer.text;
-          }
-        }
-      } else if (layer.isNumberLabel && layer.linkedNumberId) {
-        const parentNumber = layers.find(l => l.id === layer.linkedNumberId);
-        if (parentNumber) {
-          const mode = parentNumber.numberFontMode || layer.numberFontMode || 'fm';
-          displayText = convertNumberToSinhala(parentNumber.text, mode) || layer.text || "";
-        }
-      }
-      const matchedHitFont = fonts.find(f => f.name === layer.fontFamily || normalizeFontLookup(f.name) === normalizeFontLookup(layer.fontFamily));
-      const hitFallback = matchedHitFont && matchedHitFont.name !== layer.fontFamily ? matchedHitFont.name : undefined;
-      ctx.font = buildCanvasFontSpec(layer.fontSize, layer.fontFamily, layer.isBold, layer.isItalic, true, hitFallback);
-
-      let width = 0;
-      if (layer.type === 'date') {
-        const resolvedDate = resolveDateDisplay(layer, displayText);
-        if (resolvedDate.isSinhalaDate) {
-          const monthFontSize = ((layer.sinhalaMonthFontSize || layer.fontSize) * (canvas.width / 1000));
-          const monthFontStr = buildCanvasFontSpec(monthFontSize, layer.fontFamily, layer.isBold, layer.isItalic, true, hitFallback);
-          const origFont = ctx.font;
-          const parts = getSinhalaDateParts(resolvedDate.yearStr, resolvedDate.monthStr, resolvedDate.dayStr);
-          width = parts.reduce((sum, p) => {
-            ctx.font = p.isMonth ? monthFontStr : origFont;
-            return sum + ctx.measureText(p.text).width;
-          }, 0);
-          ctx.font = origFont;
-        } else {
-          displayText = resolvedDate.displayText;
-          width = ctx.measureText(displayText).width;
-        }
-      } else {
-        width = ctx.measureText(displayText).width;
-      }
-
-      const x = (layer.x / 100) * canvas.width;
-      const y = (layer.y / 100) * canvas.height;
-      const height = layer.fontSize;
-      
-      let startX = x - width / 2;
-      if (layer.textAlign === 'left') startX = x;
-      if (layer.textAlign === 'right') startX = x - width;
-
-      let endX = startX + width;
-      if (layer.hasSuffixList && layer.selectedSuffix) {
-        const prevFont = ctx.font;
-        const matchedHitSuf = fonts.find(f => f.name === (layer.suffixFontFamily || layer.fontFamily) || normalizeFontLookup(f.name) === normalizeFontLookup(layer.suffixFontFamily || layer.fontFamily));
-        const sufHitFallback = matchedHitSuf && matchedHitSuf.name !== (layer.suffixFontFamily || layer.fontFamily) ? matchedHitSuf.name : undefined;
-        ctx.font = buildCanvasFontSpec(layer.suffixFontSize || layer.fontSize, layer.suffixFontFamily || layer.fontFamily, layer.isBold, layer.isItalic, true, sufHitFallback);
-        const sufMetrics = ctx.measureText(layer.selectedSuffix);
-        const gap = layer.suffixGap !== undefined ? layer.suffixGap : 4;
-        endX += gap + sufMetrics.width;
-        ctx.font = prevFont;
-      }
-
+      const bounds = getLayerBoundsPct(ctx, canvas.width, canvas.height, layer);
       return (
-        mouseX >= startX &&
-        mouseX <= endX &&
-        mouseY >= y - height / 2 &&
-        mouseY <= y + height / 2
+        mouseX >= bounds.startXPx &&
+        mouseX <= bounds.endXPx &&
+        mouseY >= bounds.startYPx &&
+        mouseY <= bounds.endYPx
       );
     });
+  };
+
+  const toggleLayerInSelection = (id: string) => {
+    isMultiSelectChangeRef.current = true;
+    setSelectedLayerIds(prev => {
+      const exists = prev.includes(id);
+      const next = exists ? prev.filter(item => item !== id) : [...prev, id];
+      const nextPrimary = exists ? (next[next.length - 1] || null) : id;
+      setSelectedLayerId(nextPrimary);
+      return next;
+    });
+  };
+
+  const getEffectiveSelectedIds = (): string[] => {
+    if (selectedLayerIds.length > 0) return selectedLayerIds;
+    return selectedLayerId ? [selectedLayerId] : [];
+  };
+
+  const nudgeSelectedLayers = (dxPct: number, dyPct: number) => {
+    const currentProject = projects.find(p => p.id === currentProjectId);
+    if (currentProject?.isLocked) return;
+    const targetIds = new Set(getEffectiveSelectedIds());
+    if (targetIds.size === 0) return;
+
+    setLayers(prev =>
+      prev.map(l =>
+        targetIds.has(l.id)
+          ? {
+              ...l,
+              x: Math.round((l.x + dxPct) * 100) / 100,
+              y: Math.round((l.y + dyPct) * 100) / 100,
+            }
+          : l
+      )
+    );
+  };
+
+  const alignSelectedLayers = (mode: 'left' | 'centerX' | 'right' | 'top' | 'middleY' | 'bottom') => {
+    const currentProject = projects.find(p => p.id === currentProjectId);
+    if (currentProject?.isLocked) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+
+    const targetIds = getEffectiveSelectedIds();
+    if (targetIds.length < 2) return;
+
+    const entries = targetIds
+      .map(id => layers.find(l => l.id === id))
+      .filter((l): l is TextLayer => Boolean(l))
+      .map(layer => ({
+        layer,
+        bounds: getLayerBoundsPct(ctx, canvas.width, canvas.height, layer),
+      }));
+
+    if (entries.length < 2) return;
+
+    const minLeft = Math.min(...entries.map(e => e.bounds.left));
+    const maxRight = Math.max(...entries.map(e => e.bounds.right));
+    const midCenterX = (minLeft + maxRight) / 2;
+    const minTop = Math.min(...entries.map(e => e.bounds.top));
+    const maxBottom = Math.max(...entries.map(e => e.bounds.bottom));
+    const minAnchorY = Math.min(...entries.map(e => e.layer.y));
+    const maxAnchorY = Math.max(...entries.map(e => e.layer.y));
+    const midRowY = (minAnchorY + maxAnchorY) / 2;
+
+    const updates = new Map<string, { x?: number; y?: number }>();
+    for (const { layer, bounds } of entries) {
+      if (mode === 'left') {
+        updates.set(layer.id, { x: Math.round((layer.x + (minLeft - bounds.left)) * 100) / 100 });
+      } else if (mode === 'centerX') {
+        updates.set(layer.id, { x: Math.round((layer.x + (midCenterX - bounds.centerX)) * 100) / 100 });
+      } else if (mode === 'right') {
+        updates.set(layer.id, { x: Math.round((layer.x + (maxRight - bounds.right)) * 100) / 100 });
+      } else if (mode === 'top') {
+        updates.set(layer.id, { y: Math.round((layer.y + (minTop - bounds.top)) * 100) / 100 });
+      } else if (mode === 'middleY') {
+        updates.set(layer.id, { y: Math.round(midRowY * 100) / 100 });
+      } else if (mode === 'bottom') {
+        updates.set(layer.id, { y: Math.round((layer.y + (maxBottom - bounds.bottom)) * 100) / 100 });
+      }
+    }
+
+    setLayers(prev =>
+      prev.map(l => {
+        const patch = updates.get(l.id);
+        return patch ? { ...l, ...patch } : l;
+      })
+    );
+  };
+
+  const distributeSelectedLayers = (axis: 'horizontal' | 'vertical') => {
+    const currentProject = projects.find(p => p.id === currentProjectId);
+    if (currentProject?.isLocked) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+
+    const targetIds = getEffectiveSelectedIds();
+    if (targetIds.length < 3) return;
+
+    const entries = targetIds
+      .map(id => layers.find(l => l.id === id))
+      .filter((l): l is TextLayer => Boolean(l))
+      .map(layer => ({
+        layer,
+        bounds: getLayerBoundsPct(ctx, canvas.width, canvas.height, layer),
+      }));
+
+    if (entries.length < 3) return;
+    const updates = new Map<string, { x?: number; y?: number }>();
+
+    if (axis === 'vertical') {
+      const sorted = [...entries].sort((a, b) => a.layer.y - b.layer.y);
+      const firstY = sorted[0].layer.y;
+      const lastY = sorted[sorted.length - 1].layer.y;
+      const step = (lastY - firstY) / (sorted.length - 1);
+      sorted.forEach((entry, i) => {
+        updates.set(entry.layer.id, { y: Math.round((firstY + i * step) * 100) / 100 });
+      });
+    } else {
+      const sorted = [...entries].sort((a, b) => a.bounds.centerX - b.bounds.centerX);
+      const firstLeft = sorted[0].bounds.left;
+      const lastRight = sorted[sorted.length - 1].bounds.right;
+      const totalWidths = sorted.reduce((acc, e) => acc + e.bounds.widthPct, 0);
+      const freeSpace = lastRight - firstLeft - totalWidths;
+
+      if (freeSpace > 0) {
+        const gap = freeSpace / (sorted.length - 1);
+        let cursorLeft = firstLeft;
+        sorted.forEach((entry, i) => {
+          if (i > 0 && i < sorted.length - 1) {
+            const deltaX = cursorLeft - entry.bounds.left;
+            updates.set(entry.layer.id, { x: Math.round((entry.layer.x + deltaX) * 100) / 100 });
+          }
+          cursorLeft += entry.bounds.widthPct + gap;
+        });
+      } else {
+        const firstCx = sorted[0].bounds.centerX;
+        const lastCx = sorted[sorted.length - 1].bounds.centerX;
+        const step = (lastCx - firstCx) / (sorted.length - 1);
+        sorted.forEach((entry, i) => {
+          const targetCx = firstCx + i * step;
+          const deltaX = targetCx - entry.bounds.centerX;
+          updates.set(entry.layer.id, { x: Math.round((entry.layer.x + deltaX) * 100) / 100 });
+        });
+      }
+    }
+
+    setLayers(prev =>
+      prev.map(l => {
+        const patch = updates.get(l.id);
+        return patch ? { ...l, ...patch } : l;
+      })
+    );
+  };
+
+  const matchSelectedLayerAxis = (axis: 'x' | 'y', referenceLayerId: string) => {
+    const currentProject = projects.find(p => p.id === currentProjectId);
+    if (currentProject?.isLocked) return;
+    if (referenceLayerId === '__canvas_center__') {
+      const targetIds = new Set(getEffectiveSelectedIds());
+      if (targetIds.size === 0) return;
+      setLayers(prev => prev.map(l => (targetIds.has(l.id) ? { ...l, [axis]: 50 } : l)));
+      return;
+    }
+    const refLayer = layers.find(l => l.id === referenceLayerId);
+    if (!refLayer) return;
+    const targetIds = new Set(getEffectiveSelectedIds());
+    if (targetIds.size === 0) return;
+    setLayers(prev =>
+      prev.map(l => (targetIds.has(l.id) ? { ...l, [axis]: Math.round(refLayer[axis] * 100) / 100 } : l))
+    );
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
@@ -3582,12 +3960,93 @@ export default function App() {
       }
     }
 
-    // 3. Fallback to text layer selection
+    // 3. Text layer selection (supports Shift+Click multi-select + group drag + smart snapping)
     const clickedLayer = getLayerAtPosition(mouseX, mouseY);
 
     if (clickedLayer) {
       if (!isLocked) {
-        setSelectedLayerId(clickedLayer.id);
+        let activeIds: string[];
+        if (e.shiftKey) {
+          const exists = selectedLayerIds.includes(clickedLayer.id);
+          activeIds = exists
+            ? selectedLayerIds.filter(id => id !== clickedLayer.id)
+            : [...selectedLayerIds, clickedLayer.id];
+          isMultiSelectChangeRef.current = true;
+          setSelectedLayerIds(activeIds);
+          setSelectedLayerId(exists ? (activeIds[activeIds.length - 1] || null) : clickedLayer.id);
+        } else if (selectedLayerIds.includes(clickedLayer.id) && selectedLayerIds.length > 1) {
+          activeIds = selectedLayerIds;
+          isMultiSelectChangeRef.current = true;
+          setSelectedLayerId(clickedLayer.id);
+        } else {
+          activeIds = [clickedLayer.id];
+          isMultiSelectChangeRef.current = true;
+          setSelectedLayerIds(activeIds);
+          setSelectedLayerId(clickedLayer.id);
+        }
+
+        if (!activeIds.includes(clickedLayer.id)) {
+          return;
+        }
+
+        const ctx = canvas.getContext("2d");
+        const initialPositions: Record<string, { x: number; y: number }> = {};
+        activeIds.forEach(id => {
+          const l = layers.find(item => item.id === id);
+          if (l) initialPositions[id] = { x: l.x, y: l.y };
+        });
+
+        const anchorBounds = ctx
+          ? getLayerBoundsPct(ctx, canvas.width, canvas.height, clickedLayer)
+          : {
+              left: clickedLayer.x,
+              centerX: clickedLayer.x,
+              right: clickedLayer.x,
+              top: clickedLayer.y,
+              bottom: clickedLayer.y,
+            };
+
+        const xTargets: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }> = [
+          { pct: 50, kind: 'canvas', label: 'Center X' },
+        ];
+        const yTargets: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }> = [
+          { pct: 50, kind: 'canvas', label: 'Center Y' },
+        ];
+
+        const activeSet = new Set(activeIds);
+        for (const other of layers) {
+          if (activeSet.has(other.id) || other.visible === false) continue;
+          const ob = ctx
+            ? getLayerBoundsPct(ctx, canvas.width, canvas.height, other)
+            : { left: other.x, centerX: other.x, right: other.x, top: other.y, bottom: other.y };
+          xTargets.push({ pct: other.x, kind: 'anchor', label: other.name });
+          xTargets.push({ pct: ob.left, kind: 'edge', label: other.name });
+          xTargets.push({ pct: ob.centerX, kind: 'edge', label: other.name });
+          xTargets.push({ pct: ob.right, kind: 'edge', label: other.name });
+
+          yTargets.push({ pct: other.y, kind: 'anchor', label: other.name });
+          yTargets.push({ pct: ob.top, kind: 'edge', label: other.name });
+          yTargets.push({ pct: ob.bottom, kind: 'edge', label: other.name });
+        }
+
+        dragSnapTargetsRef.current = { x: xTargets, y: yTargets };
+        activeGuidesRef.current = { vertical: [], horizontal: [] };
+        multiDragStartRef.current = {
+          mouseX,
+          mouseY,
+          anchorLayerId: clickedLayer.id,
+          anchorInitial: {
+            x: clickedLayer.x,
+            y: clickedLayer.y,
+            left: anchorBounds.left,
+            centerX: anchorBounds.centerX,
+            right: anchorBounds.right,
+            top: anchorBounds.top,
+            bottom: anchorBounds.bottom,
+          },
+          initialPositions,
+        };
+
         dragTargetRef.current = 'layer';
         isDraggingRef.current = true;
         dragStartPos.current = {
@@ -3596,8 +4055,14 @@ export default function App() {
         };
       }
     } else {
-      setSelectedLayerId(null);
-      dragTargetRef.current = null;
+      if (!isLocked && e.button === 0) {
+        dragTargetRef.current = 'marquee';
+        isDraggingRef.current = true;
+        marqueeRef.current = { startX: mouseX, startY: mouseY, endX: mouseX, endY: mouseY };
+      } else {
+        setSelectedLayerId(null);
+        dragTargetRef.current = null;
+      }
     }
   };
 
@@ -3613,6 +4078,13 @@ export default function App() {
     const scaleY = canvas.height / rect.height;
     const mouseX = (e.clientX - rect.left) * scaleX;
     const mouseY = (e.clientY - rect.top) * scaleY;
+
+    if (isDraggingRef.current && dragTargetRef.current === 'marquee' && !isLocked && marqueeRef.current) {
+      marqueeRef.current = { ...marqueeRef.current, endX: mouseX, endY: mouseY };
+      canvas.style.cursor = 'crosshair';
+      drawCanvas();
+      return;
+    }
 
     if (isDraggingRef.current && selectedLayerId && !isLocked) {
       const selected = layers.find(l => l.id === selectedLayerId);
@@ -3657,10 +4129,93 @@ export default function App() {
         return;
       }
 
-      // Default: dragging layer text
-      const newX = ((mouseX - dragStartPos.current.x) / canvas.width) * 100;
-      const newY = ((mouseY - dragStartPos.current.y) / canvas.height) * 100;
-      updateLayer(selectedLayerId, { x: newX, y: newY });
+      // Dragging layer(s) with optional Shift axis-lock & Smart Magnetic Snapping (Alt temporarily disables snap)
+      const dragInfo = multiDragStartRef.current;
+      if (dragInfo) {
+        let dxPct = ((mouseX - dragInfo.mouseX) / canvas.width) * 100;
+        let dyPct = ((mouseY - dragInfo.mouseY) / canvas.height) * 100;
+
+        if (e.shiftKey) {
+          if (Math.abs(dxPct) >= Math.abs(dyPct)) dyPct = 0;
+          else dxPct = 0;
+        }
+
+        const nextVerticalGuides: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }> = [];
+        const nextHorizontalGuides: Array<{ pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string }> = [];
+
+        if (snapEnabled && !e.altKey) {
+          const thresholdX = Math.max(0.38, Math.min(1.1, (7 / Math.max(200, canvas.width * zoom)) * 100));
+          const thresholdY = Math.max(0.38, Math.min(1.1, (7 / Math.max(200, canvas.height * zoom)) * 100));
+
+          const a0 = dragInfo.anchorInitial;
+          const xCandidates = [
+            { val: a0.x + dxPct, bonus: 0.08 },
+            { val: a0.left + dxPct, bonus: 0.04 },
+            { val: a0.centerX + dxPct, bonus: 0.04 },
+            { val: a0.right + dxPct, bonus: 0.04 },
+          ];
+          let bestXMatch: { delta: number; score: number; target: { pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string } } | null = null;
+          for (const cand of xCandidates) {
+            for (const target of dragSnapTargetsRef.current.x) {
+              const dist = Math.abs(target.pct - cand.val);
+              if (dist <= thresholdX) {
+                const score = dist - (target.kind === 'anchor' || target.kind === 'canvas' ? cand.bonus : 0);
+                if (!bestXMatch || score < bestXMatch.score) {
+                  bestXMatch = { delta: target.pct - cand.val, score, target };
+                }
+              }
+            }
+          }
+          if (bestXMatch) {
+            dxPct += bestXMatch.delta;
+            nextVerticalGuides.push(bestXMatch.target);
+          }
+
+          const yCandidates = [
+            { val: a0.y + dyPct, bonus: 0.12 },
+            { val: a0.top + dyPct, bonus: 0 },
+            { val: a0.bottom + dyPct, bonus: 0 },
+          ];
+          let bestYMatch: { delta: number; score: number; target: { pct: number; kind: 'canvas' | 'anchor' | 'edge'; label?: string } } | null = null;
+          for (const cand of yCandidates) {
+            for (const target of dragSnapTargetsRef.current.y) {
+              const dist = Math.abs(target.pct - cand.val);
+              if (dist <= thresholdY) {
+                const score = dist - (target.kind === 'anchor' || target.kind === 'canvas' ? cand.bonus : 0);
+                if (!bestYMatch || score < bestYMatch.score) {
+                  bestYMatch = { delta: target.pct - cand.val, score, target };
+                }
+              }
+            }
+          }
+          if (bestYMatch) {
+            dyPct += bestYMatch.delta;
+            nextHorizontalGuides.push(bestYMatch.target);
+          }
+        }
+
+        activeGuidesRef.current = {
+          vertical: nextVerticalGuides,
+          horizontal: nextHorizontalGuides,
+        };
+
+        const initPos = dragInfo.initialPositions;
+        setLayers(prev =>
+          prev.map(l => {
+            const base = initPos[l.id];
+            if (!base) return l;
+            return {
+              ...l,
+              x: Math.round((base.x + dxPct) * 100) / 100,
+              y: Math.round((base.y + dyPct) * 100) / 100,
+            };
+          })
+        );
+      } else {
+        const newX = ((mouseX - dragStartPos.current.x) / canvas.width) * 100;
+        const newY = ((mouseY - dragStartPos.current.y) / canvas.height) * 100;
+        updateLayer(selectedLayerId, { x: Math.round(newX * 100) / 100, y: Math.round(newY * 100) / 100 });
+      }
       canvas.style.cursor = 'move';
     } else {
       // Check if cursor hovers over selected layer's line handles or line
@@ -3695,9 +4250,57 @@ export default function App() {
   };
 
   const handleCanvasMouseUp = () => {
+    const wasMarquee = dragTargetRef.current === 'marquee';
+    const mq = marqueeRef.current;
+    const hadGuides =
+      activeGuidesRef.current.vertical.length > 0 ||
+      activeGuidesRef.current.horizontal.length > 0;
+
     isDraggingRef.current = false;
     dragTargetRef.current = null;
+    multiDragStartRef.current = null;
+    activeGuidesRef.current = { vertical: [], horizontal: [] };
+    marqueeRef.current = null;
+
+    if (wasMarquee && mq) {
+      const rx1 = Math.min(mq.startX, mq.endX);
+      const ry1 = Math.min(mq.startY, mq.endY);
+      const rx2 = Math.max(mq.startX, mq.endX);
+      const ry2 = Math.max(mq.startY, mq.endY);
+
+      if (Math.hypot(rx2 - rx1, ry2 - ry1) > 6 && canvasRef.current) {
+        const ctx = canvasRef.current.getContext("2d");
+        if (ctx) {
+          const hitIds: string[] = [];
+          for (const layer of layers) {
+            if (layer.visible === false) continue;
+            const b = getLayerBoundsPct(ctx, canvasRef.current.width, canvasRef.current.height, layer);
+            const intersects = !(b.endXPx < rx1 || b.startXPx > rx2 || b.endYPx < ry1 || b.startYPx > ry2);
+            if (intersects) hitIds.push(layer.id);
+          }
+          isMultiSelectChangeRef.current = true;
+          setSelectedLayerIds(hitIds);
+          setSelectedLayerId(hitIds[0] || null);
+        }
+      } else {
+        setSelectedLayerId(null);
+      }
+    }
+
+    if (hadGuides || wasMarquee) {
+      drawCanvas();
+    }
   };
+
+  useEffect(() => {
+    const handleGlobalMouseUp = () => {
+      if (isDraggingRef.current) {
+        handleCanvasMouseUp();
+      }
+    };
+    window.addEventListener("mouseup", handleGlobalMouseUp);
+    return () => window.removeEventListener("mouseup", handleGlobalMouseUp);
+  });
 
   const downloadImage = async () => {
     const canvas = canvasRef.current;
@@ -3762,11 +4365,11 @@ export default function App() {
     }
   };
 
-  // Keyboard shortcut Ctrl+C / Cmd+C on canvas to copy and track creation
+  // Keyboard shortcuts: Ctrl+C copy & Arrow keys to nudge selected layer(s) horizontally/vertically
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
         return;
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
@@ -3774,11 +4377,40 @@ export default function App() {
           e.preventDefault();
           copyImageToClipboard();
         }
+        return;
+      }
+      if (!image || isPreviewMode) return;
+      const currentProject = projects.find(p => p.id === currentProjectId);
+      if (currentProject?.isLocked) return;
+
+      const step = e.shiftKey ? 1 : 0.25;
+      if (e.key === 'ArrowLeft') {
+        if (getEffectiveSelectedIds().length > 0) {
+          e.preventDefault();
+          nudgeSelectedLayers(-step, 0);
+        }
+      } else if (e.key === 'ArrowRight') {
+        if (getEffectiveSelectedIds().length > 0) {
+          e.preventDefault();
+          nudgeSelectedLayers(step, 0);
+        }
+      } else if (e.key === 'ArrowUp') {
+        if (getEffectiveSelectedIds().length > 0) {
+          e.preventDefault();
+          nudgeSelectedLayers(0, -step);
+        }
+      } else if (e.key === 'ArrowDown') {
+        if (getEffectiveSelectedIds().length > 0) {
+          e.preventDefault();
+          nudgeSelectedLayers(0, step);
+        }
+      } else if (e.key === 'Escape' && selectedLayerIds.length > 1) {
+        setSelectedLayerId(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [image, currentProjectId, layers]);
+  }, [image, currentProjectId, layers, selectedLayerId, selectedLayerIds, isPreviewMode, projects]);
 
   if (!user) {
     return (
@@ -6523,7 +7155,39 @@ export default function App() {
                     <Coins size={13} /> Price
                   </button>
                 </div>
-                <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Layers</h3>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Layers</h3>
+                  {layers.length > 1 && !projects.find(p => p.id === currentProjectId)?.isLocked && (
+                    <div className="flex items-center gap-1.5">
+                      {selectedLayerIds.length > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedLayerId(selectedLayerId)}
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
+                          title="Exit multi-select"
+                        >
+                          Clear ({selectedLayerIds.length})
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const visibleIds = layers.filter(l => l.visible !== false).map(l => l.id);
+                            if (visibleIds.length > 0) {
+                              isMultiSelectChangeRef.current = true;
+                              setSelectedLayerIds(visibleIds);
+                              setSelectedLayerId(visibleIds[0]);
+                            }
+                          }}
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-slate-200 border border-slate-700/70 transition-colors"
+                          title="Select all layers to align or distribute"
+                        >
+                          Select All
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <div className="space-y-2">
                   {layers.length === 0 ? (
                     <p className="text-sm text-slate-600 italic text-center py-4">No layers yet</p>
@@ -6531,6 +7195,7 @@ export default function App() {
                     <AnimatePresence mode="popLayout">
                       {layers.map((layer, layerIndex) => {
                         const isProjectLocked = Boolean(projects.find(p => p.id === currentProjectId)?.isLocked);
+                        const isInSelection = selectedLayerIds.includes(layer.id) || selectedLayerId === layer.id;
                         return (
                         <motion.div
                           layout
@@ -6538,15 +7203,21 @@ export default function App() {
                           animate={{ opacity: 1, x: 0 }}
                           exit={{ opacity: 0, scale: 0.95 }}
                           key={layer.id}
-                          onClick={() => {
-                            setSelectedLayerId(layer.id);
-                            if (window.innerWidth < 768) setShowSidebar(false);
+                          onClick={(e) => {
+                            if (e.shiftKey && !isProjectLocked) {
+                              toggleLayerInSelection(layer.id);
+                            } else {
+                              setSelectedLayerId(layer.id);
+                            }
+                            if (window.innerWidth < 768 && !e.shiftKey) setShowSidebar(false);
                           }}
                           className={cn(
                             "group flex flex-col p-3 rounded-xl cursor-pointer transition-all border gap-2",
                             layer.visible === false && "opacity-60",
                             selectedLayerId === layer.id
-                              ? "bg-blue-600/10 border-blue-600/50 text-blue-400 ring-1 ring-blue-600/20"
+                              ? "bg-blue-600/15 border-blue-500/60 text-blue-300 ring-1 ring-blue-500/30"
+                              : isInSelection
+                              ? "bg-sky-600/10 border-sky-500/40 text-sky-300"
                               : "bg-slate-800/50 border-transparent hover:bg-slate-800 text-slate-400"
                           )}
                         >
@@ -6554,6 +7225,25 @@ export default function App() {
                             {/* Actions & Header */}
                             <div className="flex items-center justify-between gap-2 overflow-hidden border-b border-slate-700/30 pb-2 mb-1">
                               <div className="flex items-center gap-2 overflow-hidden flex-1">
+                                {!isProjectLocked && (
+                                  <button
+                                    type="button"
+                                    tabIndex={-1}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleLayerInSelection(layer.id);
+                                    }}
+                                    className={cn(
+                                      "w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-all",
+                                      isInSelection
+                                        ? "bg-blue-600 border-blue-400 text-white"
+                                        : "bg-slate-900/80 border-slate-600/80 opacity-40 group-hover:opacity-100 hover:border-blue-400"
+                                    )}
+                                    title="Multi-select layer for Align / Distribute"
+                                  >
+                                    {isInSelection && <Check size={10} />}
+                                  </button>
+                                )}
                                 <Type size={12} className="shrink-0 opacity-50" />
                                 <span 
                                   className="text-base font-normal tracking-wider truncate text-inherit flex items-center gap-1.5"
@@ -8733,6 +9423,132 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Position & Quick Align (X / Y) */}
+                  <div className="space-y-2.5 pt-2 border-t border-slate-800/50">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
+                        <Crosshair size={12} className="text-rose-400" />
+                        Position &amp; Arrange
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setSnapEnabled(s => !s)}
+                        className={cn(
+                          "px-2 py-0.5 rounded text-[10px] font-semibold border flex items-center gap-1 transition-colors",
+                          snapEnabled
+                            ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                            : "bg-slate-800 border-slate-700 text-slate-400"
+                        )}
+                        title="Toggle magnetic snap guides while dragging"
+                      >
+                        <Magnet size={10} />
+                        Snap {snapEnabled ? "On" : "Off"}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-slate-500 block mb-1">X Position (%)</label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            step="0.25"
+                            value={Math.round(selectedLayer.x * 100) / 100}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (!isNaN(val)) updateLayer(selectedLayer.id, { x: val });
+                            }}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-white outline-none focus:border-blue-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateLayer(selectedLayer.id, { x: 50 })}
+                            className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 shrink-0"
+                            title="Center Horizontally (50%)"
+                          >
+                            Mid
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-slate-500 block mb-1">Y Position (%)</label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            step="0.25"
+                            value={Math.round(selectedLayer.y * 100) / 100}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (!isNaN(val)) updateLayer(selectedLayer.id, { y: val });
+                            }}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-white outline-none focus:border-blue-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateLayer(selectedLayer.id, { y: 50 })}
+                            className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 shrink-0"
+                            title="Center Vertically (50%)"
+                          >
+                            Mid
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Nudge Arrows */}
+                    <div className="flex items-center justify-between gap-2 bg-slate-800/50 border border-slate-700/60 rounded-lg px-2 py-1.5">
+                      <span className="text-[10px] text-slate-400">Nudge (0.25%)</span>
+                      <div className="flex items-center gap-1">
+                        <button type="button" onClick={() => nudgeSelectedLayers(-0.25, 0)} className="p-1 rounded bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700" title="Nudge Left"><ArrowLeft size={12} /></button>
+                        <button type="button" onClick={() => nudgeSelectedLayers(0, -0.25)} className="p-1 rounded bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700" title="Nudge Up"><ArrowUp size={12} /></button>
+                        <button type="button" onClick={() => nudgeSelectedLayers(0, 0.25)} className="p-1 rounded bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700" title="Nudge Down"><ArrowDown size={12} /></button>
+                        <button type="button" onClick={() => nudgeSelectedLayers(0.25, 0)} className="p-1 rounded bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700" title="Nudge Right"><ArrowRight size={12} /></button>
+                      </div>
+                    </div>
+
+                    {/* Match Row / Column with another layer */}
+                    {layers.length > 1 && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) matchSelectedLayerAxis('y', e.target.value);
+                          }}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200 outline-none cursor-pointer"
+                          title="Put this layer on the exact same horizontal row (Y) as another layer"
+                        >
+                          <option value="">Same Row (Y) as...</option>
+                          <option value="__canvas_center__">Canvas Center (50%)</option>
+                          {layers
+                            .filter(l => l.id !== selectedLayer.id)
+                            .map(l => (
+                              <option key={l.id} value={l.id}>
+                                {l.name || "Layer"} ({Math.round(l.y * 10) / 10}%)
+                              </option>
+                            ))}
+                        </select>
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) matchSelectedLayerAxis('x', e.target.value);
+                          }}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200 outline-none cursor-pointer"
+                          title="Put this layer in the exact same vertical column (X) as another layer"
+                        >
+                          <option value="">Same Col (X) as...</option>
+                          <option value="__canvas_center__">Canvas Center (50%)</option>
+                          {layers
+                            .filter(l => l.id !== selectedLayer.id)
+                            .map(l => (
+                              <option key={l.id} value={l.id}>
+                                {l.name || "Layer"} ({Math.round(l.x * 10) / 10}%)
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
                   {selectedLayer.type !== 'date' && selectedLayer.type !== 'number' && !selectedLayer.isNumberLabel && (
                   <div className="space-y-3 pt-2 border-t border-slate-800/50">
                     <div className="flex items-center justify-between">
@@ -8955,10 +9771,7 @@ export default function App() {
         {/* Main Editor Area */}
         <main
           ref={mainContainerRef}
-          className={cn(
-            "flex-1 bg-slate-950 relative overflow-auto custom-scrollbar flex flex-col transition-all duration-300",
-            isPreviewMode ? "p-0" : "p-2 sm:p-8"
-          )}
+          className="flex-1 bg-slate-950 relative overflow-hidden flex flex-col transition-all duration-300"
         >
           {/* Mobile Sidebar Overlay */}
           <AnimatePresence>
@@ -9011,7 +9824,7 @@ export default function App() {
             </div>
           )}
           {!image ? (
-            <div className="min-h-full w-full flex items-center justify-center p-4 sm:p-8">
+            <div className="flex-1 min-h-0 w-full overflow-auto flex items-center justify-center p-4 sm:p-8">
               <div
                 {...getMainRootProps()}
                 className={cn(
@@ -9028,34 +9841,192 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <div className={cn("min-h-full min-w-full flex", isPreviewMode ? "p-2 sm:p-4" : "p-2 pb-28 sm:p-8")}>
-              <div 
-                className="relative group m-auto" 
-                style={{ 
-                  width: canvasSize.width * zoom, 
-                  height: canvasSize.height * zoom,
-                  transition: 'width 0.1s ease-out, height 0.1s ease-out' 
-                }}
-              >
-                <div 
-                  className="absolute inset-0 origin-top-left"
-                  style={{ transform: `scale(${zoom})`, transition: 'transform 0.1s ease-out' }}
-                >
-                  <div className="rounded-xl overflow-visible shadow-2xl border border-slate-800 bg-slate-900">
-                    <canvas 
-                      ref={canvasRef} 
-                      className="block cursor-default"
-                      onMouseDown={handleCanvasMouseDown}
-                      onMouseMove={handleCanvasMouseMove}
-                      onMouseUp={handleCanvasMouseUp}
-                      onMouseLeave={handleCanvasMouseUp}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        const x = Math.min(e.clientX, window.innerWidth - 240);
-                        const y = Math.min(e.clientY, window.innerHeight - 250);
-                        setCanvasContextMenu({ x, y });
-                      }}
-                    />
+            <div className="flex-1 min-h-0 w-full flex flex-col overflow-hidden">
+              {/* Pinned Arrangement & Alignment Toolbar (stays fixed above canvas scroll area) */}
+              {!isPreviewMode && !projects.find(p => p.id === currentProjectId)?.isLocked && layers.length > 0 && (
+                <div className="shrink-0 z-30 w-full flex justify-center px-2 pt-2 pb-1 bg-slate-950/90 border-b border-slate-800/50">
+                  <div className="bg-slate-900/95 backdrop-blur-md border border-slate-700/90 rounded-xl shadow-2xl px-2 py-1.5 flex flex-wrap items-center justify-center gap-1.5 text-xs max-w-full">
+                    {/* Snap Toggle */}
+                    <button
+                      type="button"
+                      onClick={() => setSnapEnabled(s => !s)}
+                      className={cn(
+                        "flex items-center gap-1 px-2 py-1 rounded-lg border font-semibold transition-colors",
+                        snapEnabled
+                          ? "bg-rose-500/20 border-rose-500/40 text-rose-200"
+                          : "bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200"
+                      )}
+                      title="Magnetic snap guides when dragging (Hold Alt to temporarily disable, Shift to lock H/V axis)"
+                    >
+                      <Magnet size={13} className={snapEnabled ? "text-rose-400" : "text-slate-400"} />
+                      <span className="hidden sm:inline">Snap</span>
+                    </button>
+
+                    {selectedLayerIds.length >= 2 ? (
+                      <>
+                        <div className="w-px h-5 bg-slate-700/80" />
+                        <span className="text-[11px] font-bold text-blue-300 px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30">
+                          {selectedLayerIds.length} selected
+                        </span>
+
+                        {/* Horizontal Alignments (Vertical columns) */}
+                        <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button type="button" onClick={() => alignSelectedLayers('left')} className="p-1.5 rounded hover:bg-slate-700 text-slate-200" title="Align Left Edges"><AlignStartVertical size={14} /></button>
+                          <button type="button" onClick={() => alignSelectedLayers('centerX')} className="p-1.5 rounded hover:bg-slate-700 text-slate-200" title="Align Centers Vertically"><AlignCenterVertical size={14} /></button>
+                          <button type="button" onClick={() => alignSelectedLayers('right')} className="p-1.5 rounded hover:bg-slate-700 text-slate-200" title="Align Right Edges"><AlignEndVertical size={14} /></button>
+                        </div>
+
+                        {/* Vertical Alignments (Horizontal rows) */}
+                        <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button type="button" onClick={() => alignSelectedLayers('top')} className="p-1.5 rounded hover:bg-slate-700 text-slate-200" title="Align Top Edges"><AlignStartHorizontal size={14} /></button>
+                          <button type="button" onClick={() => alignSelectedLayers('middleY')} className="p-1.5 rounded hover:bg-slate-700 text-emerald-300" title="Align Same Row (Middle Y)"><AlignCenterHorizontal size={14} /></button>
+                          <button type="button" onClick={() => alignSelectedLayers('bottom')} className="p-1.5 rounded hover:bg-slate-700 text-slate-200" title="Align Bottom Edges"><AlignEndHorizontal size={14} /></button>
+                        </div>
+
+                        {/* Distribute Evenly (3+ selected) */}
+                        <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button
+                            type="button"
+                            disabled={selectedLayerIds.length < 3}
+                            onClick={() => distributeSelectedLayers('horizontal')}
+                            className="p-1.5 rounded hover:bg-slate-700 text-amber-300 disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Space Evenly Horizontally (3+ layers)"
+                          >
+                            <AlignHorizontalSpaceBetween size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={selectedLayerIds.length < 3}
+                            onClick={() => distributeSelectedLayers('vertical')}
+                            className="p-1.5 rounded hover:bg-slate-700 text-amber-300 disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Space Evenly Vertically (3+ layers)"
+                          >
+                            <AlignVerticalSpaceBetween size={14} />
+                          </button>
+                        </div>
+
+                        {/* Group Nudge */}
+                        <div className="hidden md:flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button type="button" onClick={() => nudgeSelectedLayers(-0.25, 0)} className="p-1 rounded hover:bg-slate-700 text-slate-300" title="Nudge Left"><ArrowLeft size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0, -0.25)} className="p-1 rounded hover:bg-slate-700 text-slate-300" title="Nudge Up"><ArrowUp size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0, 0.25)} className="p-1 rounded hover:bg-slate-700 text-slate-300" title="Nudge Down"><ArrowDown size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0.25, 0)} className="p-1 rounded hover:bg-slate-700 text-slate-300" title="Nudge Right"><ArrowRight size={12} /></button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedLayerId(null)}
+                          className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+                          title="Clear Selection"
+                        >
+                          <X size={13} />
+                        </button>
+                      </>
+                    ) : selectedLayer ? (
+                      <>
+                        <div className="w-px h-5 bg-slate-700/80" />
+                        <span className="text-[11px] font-semibold text-slate-200 max-w-[110px] truncate px-1" style={{ fontFamily: `"${selectedLayer.fontFamily}", sans-serif` }}>
+                          {selectedLayer.name}
+                        </span>
+
+                        {layers.length > 1 && (
+                          <div className="flex items-center gap-1">
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                if (e.target.value) matchSelectedLayerAxis('y', e.target.value);
+                              }}
+                              className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-emerald-300 outline-none cursor-pointer max-w-[130px]"
+                              title="Align horizontally on the same row (Y) as another layer"
+                            >
+                              <option value="">Same Row (Y)...</option>
+                              <option value="__canvas_center__">Canvas Center Y</option>
+                              {layers
+                                .filter(l => l.id !== selectedLayer.id)
+                                .map(l => (
+                                  <option key={l.id} value={l.id}>
+                                    {l.name || "Layer"}
+                                  </option>
+                                ))}
+                            </select>
+
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                if (e.target.value) matchSelectedLayerAxis('x', e.target.value);
+                              }}
+                              className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-sky-300 outline-none cursor-pointer max-w-[130px]"
+                              title="Align vertically in the same column (X) as another layer"
+                            >
+                              <option value="">Same Col (X)...</option>
+                              <option value="__canvas_center__">Canvas Center X</option>
+                              {layers
+                                .filter(l => l.id !== selectedLayer.id)
+                                .map(l => (
+                                  <option key={l.id} value={l.id}>
+                                    {l.name || "Layer"}
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="hidden sm:flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button type="button" onClick={() => updateLayer(selectedLayer.id, { x: 50 })} className="px-1.5 py-1 rounded hover:bg-slate-700 text-cyan-300 text-[10px] font-semibold" title="Center Horizontally">Center X</button>
+                          <button type="button" onClick={() => updateLayer(selectedLayer.id, { y: 50 })} className="px-1.5 py-1 rounded hover:bg-slate-700 text-cyan-300 text-[10px] font-semibold" title="Center Vertically">Center Y</button>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/70">
+                          <button type="button" onClick={() => nudgeSelectedLayers(-0.25, 0)} className="p-1 rounded hover:bg-slate-700 text-slate-200" title="Nudge Left (or Arrow Left)"><ArrowLeft size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0, -0.25)} className="p-1 rounded hover:bg-slate-700 text-slate-200" title="Nudge Up (or Arrow Up)"><ArrowUp size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0, 0.25)} className="p-1 rounded hover:bg-slate-700 text-slate-200" title="Nudge Down (or Arrow Down)"><ArrowDown size={12} /></button>
+                          <button type="button" onClick={() => nudgeSelectedLayers(0.25, 0)} className="p-1 rounded hover:bg-slate-700 text-slate-200" title="Nudge Right (or Arrow Right)"><ArrowRight size={12} /></button>
+                        </div>
+
+                        <span className="hidden lg:inline text-[10px] text-slate-400 pl-1">
+                          Shift+Click / Drag box to multi-select
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-slate-400 px-1">
+                        Drag layer to snap • Hold Shift to lock H/V • Drag empty area to select multiple
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 overflow-auto custom-scrollbar">
+                <div className={cn("min-h-full min-w-full flex", isPreviewMode ? "p-2 sm:p-4" : "p-2 pb-28 sm:p-8 sm:pt-4")}>
+                  <div 
+                    className="relative group m-auto" 
+                    style={{ 
+                      width: canvasSize.width * zoom, 
+                      height: canvasSize.height * zoom,
+                      transition: 'width 0.1s ease-out, height 0.1s ease-out' 
+                    }}
+                  >
+                    <div 
+                      className="absolute inset-0 origin-top-left"
+                      style={{ transform: `scale(${zoom})`, transition: 'transform 0.1s ease-out' }}
+                    >
+                      <div className="rounded-xl overflow-visible shadow-2xl border border-slate-800 bg-slate-900">
+                        <canvas 
+                          ref={canvasRef} 
+                          className="block cursor-default"
+                          onMouseDown={handleCanvasMouseDown}
+                          onMouseMove={handleCanvasMouseMove}
+                          onMouseUp={handleCanvasMouseUp}
+                          onMouseLeave={handleCanvasMouseUp}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            const x = Math.min(e.clientX, window.innerWidth - 240);
+                            const y = Math.min(e.clientY, window.innerHeight - 250);
+                            setCanvasContextMenu({ x, y });
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>

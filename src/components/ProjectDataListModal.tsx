@@ -1,16 +1,17 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
-  X, Plus, Trash2, Edit2, Upload, Download, FileSpreadsheet, FileJson,
+  X, Plus, Trash2, Edit2, Upload, Download, FileSpreadsheet, FileJson, FileText,
   Database, Search, ArrowRight, ArrowLeft, ArrowLeftRight,
   RefreshCw, Share2, CheckCircle2, Save,
   Wand2, Copy, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, LayoutList, SlidersHorizontal,
   Eye, AlignLeft, AlignCenter, AlignRight, ArrowUp, ArrowDown,
   Image as ImageIcon, Check, ChevronDown, ChevronUp, Sparkles, Printer, Calendar, Globe, Lock, Tags, MoreVertical, Coins
 } from "lucide-react";
+import { PDFDocument } from "pdf-lib";
 import {
   TextLayer, Font, prepareLayersForRow, generateCardBlob, loadImage,
   GroupedCardOptions, renderGroupedCardToCanvas, generateGroupedCardBlob, GroupedRenderResult,
-  ensurePngBlobForClipboard
+  ensurePngBlobForClipboard, ensureCanvasFontsLoaded
 } from "../utils/cardRenderer";
 import { convertNumberToSinhala } from "../utils/sinhalaConverter";
 import { isPriceLayer, parsePriceValue, formatPriceNumber } from "../utils/priceUtils";
@@ -1145,10 +1146,23 @@ export function ProjectDataListModal({
   const [previewSingleItemId, setPreviewSingleItemId] = useState<string | null>(null);
   const singlePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isRenderingSinglePreview, setIsRenderingSinglePreview] = useState(false);
+  const [pdfExportState, setPdfExportState] = useState<{
+    active: boolean;
+    current: number;
+    total: number;
+    status: string;
+  }>({ active: false, current: 0, total: 0, status: "" });
+  const cancelPdfExportRef = useRef(false);
   const templateUploadInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadRoleRef = useRef<"male" | "female" | "multiple" | "fallback" | "manualGroup" | "manualSingle" | "replaceDefault" | "replaceTemplate" | null>(null);
   const pendingReplaceTemplateRef = useRef<ProjectTemplateImage | null>(null);
   const loadedImagesMapRef = useRef<Map<string, HTMLImageElement>>(new Map());
+
+  useEffect(() => {
+    if (!isOpen) {
+      cancelPdfExportRef.current = true;
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!showDataToolbarMenu) return;
@@ -4076,6 +4090,142 @@ export function ProjectDataListModal({
     onNotification({ message: `Exported ${targetList.length} records as ${format.toUpperCase()}`, type: "success" });
   };
 
+  // Export records as a multi-page PDF with 1 card image per record
+  const handleExportPdfPerRecord = async () => {
+    if (pdfExportState.active) return;
+
+    let targetList: ProjectDataItem[] = [];
+    try {
+      targetList = await fetchAllMatchingRowsForBulkAction();
+    } catch {
+      onNotification({ message: "Failed to load records for PDF export", type: "error" });
+      return;
+    }
+    if (targetList.length === 0) {
+      onNotification({ message: "No records to export as PDF", type: "info" });
+      return;
+    }
+
+    cancelPdfExportRef.current = false;
+    const total = targetList.length;
+    setPdfExportState({
+      active: true,
+      current: 0,
+      total,
+      status: "Preparing fonts & templates...",
+    });
+
+    try {
+      await ensureCanvasFontsLoaded(activeLayers, fonts);
+      if (cancelPdfExportRef.current) {
+        onNotification({ message: "PDF export cancelled", type: "info" });
+        return;
+      }
+
+      const pdfDoc = await PDFDocument.create();
+      const safeName = project.name.replace(/[^a-zA-Z0-9_\u0D80-\u0DFF-]/g, "_") || "Project";
+      pdfDoc.setTitle(`${project.name} - Cards (${total})`);
+
+      for (let i = 0; i < total; i++) {
+        if (cancelPdfExportRef.current) {
+          onNotification({ message: "PDF export cancelled", type: "info" });
+          return;
+        }
+
+        const item = targetList[i];
+        const cardTitle = item.rowName?.trim() || `Record ${i + 1}`;
+        setPdfExportState({
+          active: true,
+          current: i,
+          total,
+          status: `Rendering ${i + 1} of ${total}: ${cardTitle}`,
+        });
+
+        // Yield before heavy canvas/image work so progress & Cancel button stay responsive
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (cancelPdfExportRef.current) {
+          onNotification({ message: "PDF export cancelled", type: "info" });
+          return;
+        }
+
+        const selection = resolveGroupOrRowImage({
+          items: [item],
+          overrideKey: `row_${item.id}`,
+          groupConfig,
+          activeLayers,
+          groupByLayerId: "",
+          templates: projectTemplates,
+          defaultImageUrl: effectiveDefaultImageUrl,
+        });
+        const img = await getLoadedImageForUrl(selection.url);
+        const rowLayers = prepareLayersForRow(activeLayers, item.rowValues || {});
+        const blob = await generateCardBlob(img, rowLayers, fonts);
+        const jpgBytes = new Uint8Array(await blob.arrayBuffer());
+        const jpgImage = await pdfDoc.embedJpg(jpgBytes);
+
+        // Respect PDF page dimension limit (14,400 pt) while keeping exact aspect ratio
+        const maxDim = Math.max(jpgImage.width, jpgImage.height);
+        const scale = maxDim > 14400 ? 14400 / maxDim : 1;
+        const pageWidth = jpgImage.width * scale;
+        const pageHeight = jpgImage.height * scale;
+
+        const page = pdfDoc.addPage([pageWidth, pageHeight]);
+        page.drawImage(jpgImage, {
+          x: 0,
+          y: 0,
+          width: pageWidth,
+          height: pageHeight,
+        });
+
+        setPdfExportState({
+          active: true,
+          current: i + 1,
+          total,
+          status: `Added ${i + 1} of ${total}: ${cardTitle}`,
+        });
+      }
+
+      if (cancelPdfExportRef.current) {
+        onNotification({ message: "PDF export cancelled", type: "info" });
+        return;
+      }
+
+      setPdfExportState({
+        active: true,
+        current: total,
+        total,
+        status: `Packaging ${total} ${total === 1 ? "page" : "pages"} into PDF file...`,
+      });
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+
+      const pdfBytes = await pdfDoc.save();
+      const pdfBuffer = pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer;
+      const pdfBlob = new Blob([pdfBuffer], { type: "application/pdf" });
+      const pdfUrl = URL.createObjectURL(pdfBlob);
+      const filename = `${safeName}_Cards_${total}.pdf`;
+
+      const a = document.createElement("a");
+      a.href = pdfUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(pdfUrl), 30000);
+
+      onRecordCreationEvents(total, "download").catch(() => {});
+      onNotification({
+        message: `Downloaded PDF "${filename}" (${total} ${total === 1 ? "record" : "records"}, 1 record per page)`,
+        type: "success",
+      });
+    } catch (err) {
+      console.error("PDF export failed:", err);
+      onNotification({ message: "Failed to generate PDF file", type: "error" });
+    } finally {
+      cancelPdfExportRef.current = false;
+      setPdfExportState({ active: false, current: 0, total: 0, status: "" });
+    }
+  };
+
   // Generate & download, share, or copy a single row image directly
   const handleRowCardAction = async (
     item: ProjectDataItem,
@@ -5191,6 +5341,20 @@ export function ProjectDataListModal({
                     <span>Export JSON</span>
                   </button>
 
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={displayRecordCount === 0 || pdfExportState.active}
+                    onClick={() => {
+                      setShowDataToolbarMenu(false);
+                      void handleExportPdfPerRecord();
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-rose-200 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <FileText size={14} className="text-rose-400 shrink-0" />
+                    <span>Export PDF (1 Record / Img)</span>
+                  </button>
+
                   {hasDateField && (
                     <>
                       <div className="my-1 border-t border-slate-800" />
@@ -5304,27 +5468,47 @@ export function ProjectDataListModal({
             </div>
           </div>
 
-          {/* Preview & Print Button (Top right on mobile Row 1, far right on desktop) */}
-          <button
-            type="button"
-            onClick={() => void handleOpenPreviewAndPrint()}
-            disabled={displayRecordCount === 0}
-            className="order-2 sm:order-3 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1 sm:py-1.5 h-8 sm:h-auto rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold shadow-md disabled:opacity-40 transition-all cursor-pointer shrink-0"
-            title="Preview rendered card and select which image to print on"
-          >
-            <Eye size={13} className="text-white shrink-0" />
-            <span className="sm:hidden">
-              Preview ({selectedIds.size > 0 ? selectedIds.size : displayRecordCount})
-            </span>
-            <span className="hidden sm:inline">
-              Preview & Print{" "}
-              {selectedIds.size > 0
-                ? `(${selectedIds.size} Selected)`
-                : displayRecordCount === 1
-                ? "(1 Record)"
-                : `(${displayRecordCount} Records)`}
-            </span>
-          </button>
+          {/* Download PDF & Preview & Print Buttons */}
+          <div className="order-2 sm:order-3 flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleExportPdfPerRecord()}
+              disabled={displayRecordCount === 0 || pdfExportState.active}
+              className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 h-8 sm:h-auto rounded-lg bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 border border-rose-500/40 font-semibold shadow-sm disabled:opacity-40 transition-all cursor-pointer shrink-0"
+              title="Download a PDF file with 1 card image per record"
+            >
+              {pdfExportState.active ? (
+                <RefreshCw size={13} className="text-rose-300 animate-spin shrink-0" />
+              ) : (
+                <FileText size={13} className="text-rose-300 shrink-0" />
+              )}
+              <span className="sm:hidden">PDF</span>
+              <span className="hidden sm:inline">
+                Download PDF ({selectedIds.size > 0 ? `${selectedIds.size} Selected` : displayRecordCount})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleOpenPreviewAndPrint()}
+              disabled={displayRecordCount === 0}
+              className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1 sm:py-1.5 h-8 sm:h-auto rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold shadow-md disabled:opacity-40 transition-all cursor-pointer shrink-0"
+              title="Preview rendered card and select which image to print on"
+            >
+              <Eye size={13} className="text-white shrink-0" />
+              <span className="sm:hidden">
+                Preview ({selectedIds.size > 0 ? selectedIds.size : displayRecordCount})
+              </span>
+              <span className="hidden sm:inline">
+                Preview & Print{" "}
+                {selectedIds.size > 0
+                  ? `(${selectedIds.size} Selected)`
+                  : displayRecordCount === 1
+                  ? "(1 Record)"
+                  : `(${displayRecordCount} Records)`}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Live API Auto-Load Status / Error Banner */}
@@ -8850,6 +9034,59 @@ export function ProjectDataListModal({
               <Trash2 size={14} className="shrink-0" />
               <span>Delete Record</span>
             </button>
+          </div>
+        )}
+
+        {/* PDF EXPORT PROGRESS MODAL */}
+        {pdfExportState.active && (
+          <div className="fixed inset-0 z-[195] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-md w-full p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-300 shrink-0">
+                    <FileText size={18} />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-bold text-white">Generating PDF (1 Record / Image)</h4>
+                    <p className="text-[11px] text-slate-400 font-mono">
+                      {pdfExportState.current} / {pdfExportState.total} cards
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-mono font-bold text-rose-300">
+                  {pdfExportState.total > 0
+                    ? Math.round((pdfExportState.current / pdfExportState.total) * 100)
+                    : 0}%
+                </span>
+              </div>
+
+              <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-rose-500 to-amber-500 transition-all duration-150"
+                  style={{
+                    width: `${
+                      pdfExportState.total > 0
+                        ? Math.min(100, Math.round((pdfExportState.current / pdfExportState.total) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+
+              <p className="text-xs text-slate-300 truncate">{pdfExportState.status}</p>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelPdfExportRef.current = true;
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
