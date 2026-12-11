@@ -411,6 +411,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
   const mainContainerRef = useRef<HTMLElement>(null);
+  const canvasScrollRef = useRef<HTMLDivElement>(null);
   const isDraggingRef = useRef(false);
   const dragStartPos = useRef({ x: 0, y: 0 });
   const dragTargetRef = useRef<'layer' | 'marquee' | 'line-p1' | 'line-p2' | 'line-move' | null>(null);
@@ -3467,59 +3468,83 @@ export default function App() {
       const guides = activeGuidesRef.current;
       if (guides.vertical.length > 0 || guides.horizontal.length > 0) {
         ctx.save();
-        const lineW = Math.max(1.2, 1.5 * (canvas.width / 1000));
+        const scrollEl = canvasScrollRef.current;
+        let visLeftPx = 0;
+        let visTopPx = 0;
+        let visRightPx = canvas.width;
+        let visBottomPx = canvas.height;
+        if (scrollEl) {
+          const cRect = canvas.getBoundingClientRect();
+          const sRect = scrollEl.getBoundingClientRect();
+          if (cRect.width > 0 && cRect.height > 0) {
+            visLeftPx = Math.max(0, ((sRect.left - cRect.left) / cRect.width) * canvas.width);
+            visTopPx = Math.max(0, ((sRect.top - cRect.top) / cRect.height) * canvas.height);
+            visRightPx = Math.min(canvas.width, ((sRect.right - cRect.left) / cRect.width) * canvas.width);
+            visBottomPx = Math.min(canvas.height, ((sRect.bottom - cRect.top) / cRect.height) * canvas.height);
+          }
+        }
+
+        const uiScale = 1 / Math.max(0.25, zoom);
+        const fs = Math.max(10, Math.round(12 * uiScale));
+        const padX = Math.max(4, Math.round(6 * uiScale));
+        const marginPx = Math.max(4, Math.round(8 * uiScale));
+        const lineW = Math.max(1.2, 1.5 * uiScale);
         ctx.lineWidth = lineW;
 
         for (const vg of guides.vertical) {
           const gx = (vg.pct / 100) * canvas.width;
           ctx.strokeStyle = vg.kind === 'canvas' ? '#06b6d4' : '#f43f5e';
-          ctx.setLineDash(vg.kind === 'canvas' ? [Math.max(5, 7 * (canvas.width / 1000)), Math.max(3, 5 * (canvas.width / 1000))] : []);
+          ctx.setLineDash(vg.kind === 'canvas' ? [Math.max(5, 7 * uiScale), Math.max(3, 5 * uiScale)] : []);
           ctx.beginPath();
           ctx.moveTo(gx, 0);
           ctx.lineTo(gx, canvas.height);
           ctx.stroke();
 
-          // Small coordinate tag near top edge
+          // Coordinate tag anchored to top of current visible viewport
           const badgeText = vg.kind === 'canvas' ? 'Center X' : `X ${vg.pct.toFixed(1)}%`;
-          const fs = Math.max(11, Math.round(13 * (canvas.width / 1000)));
           ctx.font = `600 ${fs}px sans-serif`;
           const tw = ctx.measureText(badgeText).width;
-          const padX = Math.max(4, 5 * (canvas.width / 1000));
           const boxW = tw + padX * 2;
           const boxH = fs + padX * 1.4;
-          const boxX = Math.min(canvas.width - boxW - 4, Math.max(4, gx - boxW / 2));
+          const boxX = Math.min(
+            Math.max(marginPx, visRightPx - boxW - marginPx),
+            Math.max(visLeftPx + marginPx, gx - boxW / 2)
+          );
+          const boxY = Math.min(canvas.height - boxH - marginPx, Math.max(marginPx, visTopPx + marginPx));
           ctx.fillStyle = vg.kind === 'canvas' ? '#0891b2' : '#e11d48';
-          ctx.fillRect(boxX, 6, boxW, boxH);
+          ctx.fillRect(boxX, boxY, boxW, boxH);
           ctx.fillStyle = '#ffffff';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(badgeText, boxX + boxW / 2, 6 + boxH / 2);
+          ctx.fillText(badgeText, boxX + boxW / 2, boxY + boxH / 2);
         }
 
         for (const hg of guides.horizontal) {
           const gy = (hg.pct / 100) * canvas.height;
           ctx.strokeStyle = hg.kind === 'canvas' ? '#06b6d4' : '#f43f5e';
-          ctx.setLineDash(hg.kind === 'canvas' ? [Math.max(5, 7 * (canvas.width / 1000)), Math.max(3, 5 * (canvas.width / 1000))] : []);
+          ctx.setLineDash(hg.kind === 'canvas' ? [Math.max(5, 7 * uiScale), Math.max(3, 5 * uiScale)] : []);
           ctx.beginPath();
           ctx.moveTo(0, gy);
           ctx.lineTo(canvas.width, gy);
           ctx.stroke();
 
-          // Small coordinate tag near left edge
+          // Coordinate tag anchored to left of current visible viewport
           const badgeText = hg.kind === 'canvas' ? 'Center Y' : `Y ${hg.pct.toFixed(1)}%`;
-          const fs = Math.max(11, Math.round(13 * (canvas.width / 1000)));
           ctx.font = `600 ${fs}px sans-serif`;
           const tw = ctx.measureText(badgeText).width;
-          const padX = Math.max(4, 5 * (canvas.width / 1000));
           const boxW = tw + padX * 2;
           const boxH = fs + padX * 1.4;
-          const boxY = Math.min(canvas.height - boxH - 4, Math.max(4, gy - boxH / 2));
+          const boxX = Math.min(canvas.width - boxW - marginPx, Math.max(marginPx, visLeftPx + marginPx));
+          const boxY = Math.min(
+            Math.max(marginPx, visBottomPx - boxH - marginPx),
+            Math.max(visTopPx + marginPx, gy - boxH / 2)
+          );
           ctx.fillStyle = hg.kind === 'canvas' ? '#0891b2' : '#e11d48';
-          ctx.fillRect(6, boxY, boxW, boxH);
+          ctx.fillRect(boxX, boxY, boxW, boxH);
           ctx.fillStyle = '#ffffff';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(badgeText, 6 + boxW / 2, boxY + boxH / 2);
+          ctx.fillText(badgeText, boxX + boxW / 2, boxY + boxH / 2);
         }
         ctx.restore();
       }
@@ -9928,6 +9953,9 @@ export default function App() {
                         <span className="text-[11px] font-semibold text-slate-200 max-w-[110px] truncate px-1" style={{ fontFamily: `"${selectedLayer.fontFamily}", sans-serif` }}>
                           {selectedLayer.name}
                         </span>
+                        <span className="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700/80 text-rose-300 shrink-0">
+                          X {(Math.round(selectedLayer.x * 10) / 10).toFixed(1)}% · Y {(Math.round(selectedLayer.y * 10) / 10).toFixed(1)}%
+                        </span>
 
                         {layers.length > 1 && (
                           <div className="flex items-center gap-1">
@@ -9996,7 +10024,15 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex-1 min-h-0 overflow-auto custom-scrollbar">
+              <div
+                ref={canvasScrollRef}
+                onScroll={() => {
+                  if (activeGuidesRef.current.vertical.length > 0 || activeGuidesRef.current.horizontal.length > 0) {
+                    drawCanvas();
+                  }
+                }}
+                className="flex-1 min-h-0 overflow-auto custom-scrollbar"
+              >
                 <div className={cn("min-h-full min-w-full flex", isPreviewMode ? "p-2 sm:p-4" : "p-2 pb-28 sm:p-8 sm:pt-4")}>
                   <div 
                     className="relative group m-auto" 
