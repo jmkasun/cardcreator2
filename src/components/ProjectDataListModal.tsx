@@ -4,7 +4,7 @@ import {
   Database, Search, ArrowRight, ArrowLeft, ArrowLeftRight,
   RefreshCw, Share2, CheckCircle2, Save,
   Wand2, Copy, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, LayoutList, SlidersHorizontal,
-  Eye, AlignLeft, AlignCenter, AlignRight, ArrowUp, ArrowDown,
+  Eye, AlignLeft, AlignCenter, AlignRight, ArrowUp, ArrowDown, ArrowUpDown,
   Image as ImageIcon, Check, ChevronDown, ChevronUp, Sparkles, Printer, Calendar, Globe, Lock, Tags, MoreVertical, Coins
 } from "lucide-react";
 import { PDFDocument } from "pdf-lib";
@@ -153,6 +153,73 @@ function applyCurrentYearToDateValue(raw: string, targetYear = new Date().getFul
     return s.replace(/\b(19\d{2}|20\d{2})\b/, yearStr);
   }
   return raw;
+}
+
+function sortSourceRecords(
+  records: Array<Record<string, string>>,
+  sortField: string,
+  sortDirection: "asc" | "desc",
+  options?: { availableFields?: string[]; useCurrentYearForDates?: boolean }
+): Array<Record<string, string>> {
+  const field = String(sortField || "").trim();
+  if (!field || records.length <= 1) return records;
+
+  const availableFields = options?.availableFields;
+  const availableSet = availableFields ? new Set(availableFields) : undefined;
+  const useCurrentYear = Boolean(options?.useCurrentYearForDates);
+  const dir = sortDirection === "desc" ? -1 : 1;
+  const validNumericRe = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
+
+  const extractVal = (rec: Record<string, string>): string => {
+    let v = resolveMappedFieldValue(field, rec, availableSet).trim();
+    if (!v && availableFields) {
+      const matchedKey = availableFields.find(f => f.toLowerCase() === field.toLowerCase());
+      if (matchedKey) v = resolveMappedFieldValue(matchedKey, rec, availableSet).trim();
+    }
+    return v;
+  };
+
+  const classifyVal = (raw: string) => {
+    if (!raw) return { empty: true as const, kind: "empty" as const, str: "" };
+    if (validNumericRe.test(raw)) {
+      const num = Number(raw.replace(/,/g, ""));
+      if (Number.isFinite(num)) {
+        return { empty: false as const, kind: "num" as const, num, str: raw };
+      }
+    }
+    if (/[-/]/.test(raw) || /[a-zA-Z]{3}/.test(raw)) {
+      const adjusted = useCurrentYear ? applyCurrentYearToDateValue(raw) : raw;
+      const dateInfo = parseDateSortInfo(adjusted);
+      if (dateInfo) {
+        return { empty: false as const, kind: "date" as const, ts: dateInfo.timestamp, str: adjusted };
+      }
+    }
+    return { empty: false as const, kind: "str" as const, str: raw };
+  };
+
+  return records
+    .map((rec, idx) => ({ rec, idx, val: classifyVal(extractVal(rec)) }))
+    .sort((a, b) => {
+      if (a.val.empty && b.val.empty) return a.idx - b.idx;
+      if (a.val.empty) return 1;
+      if (b.val.empty) return -1;
+
+      let cmp = 0;
+      if (a.val.kind === "num" && b.val.kind === "num") {
+        cmp = a.val.num - b.val.num;
+      } else if (a.val.kind === "date" && b.val.kind === "date") {
+        cmp = a.val.ts - b.val.ts;
+        if (cmp === 0) {
+          cmp = a.val.str.localeCompare(b.val.str, undefined, { numeric: true, sensitivity: "base" });
+        }
+      } else {
+        cmp = a.val.str.localeCompare(b.val.str, undefined, { numeric: true, sensitivity: "base" });
+      }
+
+      if (cmp !== 0) return cmp * dir;
+      return a.idx - b.idx;
+    })
+    .map(entry => entry.rec);
 }
 
 export type DefaultDateFilter = "5days" | "week" | "7days" | "this_month" | "all";
@@ -1057,6 +1124,8 @@ export function ProjectDataListModal({
   const [tagModeRows, setTagModeRows] = useState<Record<string, boolean>>({});
   const tagInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [importMode, setImportMode] = useState<"append" | "replace">("append");
+  const [importSortField, setImportSortField] = useState<string>("");
+  const [importSortDirection, setImportSortDirection] = useState<"asc" | "desc">("asc");
   const [isImporting, setIsImporting] = useState(false);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1078,6 +1147,7 @@ export function ProjectDataListModal({
   const [isLoggingInApi, setIsLoggingInApi] = useState(false);
   const [apiLoginStatus, setApiLoginStatus] = useState<string | null>(null);
   const [liveApiSourceItems, setLiveApiSourceItems] = useState<ProjectDataItem[] | null>(null);
+  const [liveApiSortField, setLiveApiSortField] = useState<string>("");
   const [liveApiLastSyncedAt, setLiveApiLastSyncedAt] = useState<string | null>(null);
   const [liveApiLoadError, setLiveApiLoadError] = useState<string | null>(null);
   const [liveApiUrlLabel, setLiveApiUrlLabel] = useState<string>("");
@@ -1326,6 +1396,8 @@ export function ProjectDataListModal({
     useProxy?: boolean;
     useCurrentYearForDates?: boolean;
     fieldMapping?: Record<string, string>;
+    sortField?: string;
+    sortDirection?: "asc" | "desc";
     autoLoadOnOpen?: boolean;
     updatedAt?: number;
   };
@@ -1693,7 +1765,20 @@ export function ProjectDataListModal({
         throw new Error("No JSON records found in the API response.");
       }
 
-      const mappedRows = mapSourceRecordsToProjectRows(parsed.records, cfg.fieldMapping, parsed.fields, {
+      const effectiveSortField =
+        cfg.sortField && parsed.fields.includes(cfg.sortField) ? cfg.sortField : "";
+      const effectiveSortDirection: "asc" | "desc" = cfg.sortDirection === "desc" ? "desc" : "asc";
+      const sortedRecords = sortSourceRecords(
+        parsed.records,
+        effectiveSortField,
+        effectiveSortDirection,
+        {
+          availableFields: parsed.fields,
+          useCurrentYearForDates: Boolean(cfg.useCurrentYearForDates),
+        }
+      );
+
+      const mappedRows = mapSourceRecordsToProjectRows(sortedRecords, cfg.fieldMapping, parsed.fields, {
         useCurrentYearForDates: Boolean(cfg.useCurrentYearForDates),
       });
       const liveItems = toLiveProjectDataItems(mappedRows);
@@ -1702,6 +1787,7 @@ export function ProjectDataListModal({
         saveProjectApiConfig({ useProxy: true });
       }
 
+      setLiveApiSortField(effectiveSortField);
       setLiveApiSourceItems(liveItems);
       setLiveApiLastSyncedAt(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
       applyLiveApiDateFilter(liveItems, dateOpts?.filterMode);
@@ -1736,6 +1822,7 @@ export function ProjectDataListModal({
       saveProjectApiConfig({ autoLoadOnOpen: false });
     }
     setLiveApiSourceItems(null);
+    setLiveApiSortField("");
     setLiveApiLastSyncedAt(null);
     setLiveApiLoadError(null);
     setLiveApiUrlLabel("");
@@ -2333,7 +2420,7 @@ export function ProjectDataListModal({
           return Object.values(item.rowValues || {}).some(v => String(v).toLowerCase().includes(q));
         });
 
-    if (dateLayerIds.length === 0 || matched.length <= 1) return matched;
+    if (dateLayerIds.length === 0 || matched.length <= 1 || Boolean(liveApiSortField)) return matched;
 
     const orderedDateLayerIds =
       groupByLayerId && dateLayerIds.includes(groupByLayerId)
@@ -2355,7 +2442,7 @@ export function ProjectDataListModal({
         return cmp !== 0 ? cmp : a.idx - b.idx;
       })
       .map(entry => entry.item);
-  }, [liveApiSourceItems, items, searchQuery, dateLayerIds, groupByLayerId, activeMonthDaysRank]);
+  }, [liveApiSourceItems, liveApiSortField, items, searchQuery, dateLayerIds, groupByLayerId, activeMonthDaysRank]);
 
   // Price column totals (uses server-computed totals across all matching rows in DB paged mode)
   const priceTotals = useMemo(() => {
@@ -3518,6 +3605,8 @@ export function ProjectDataListModal({
         });
         setFieldMapping(computeAutoMapping(parsed.fields));
         setTagModeRows({});
+        setImportSortField("");
+        setImportSortDirection("asc");
         setShowImportWizard(true);
       } catch (err) {
         console.error("File parse error:", err);
@@ -3887,6 +3976,10 @@ export function ProjectDataListModal({
         });
       }
 
+      const restoredSortField =
+        saved?.sortField && parsed.fields.includes(saved.sortField) ? saved.sortField : "";
+      const restoredSortDirection: "asc" | "desc" = saved?.sortDirection === "desc" ? "desc" : "asc";
+
       setImportFileInfo({
         fileName: trimmedUrl,
         format: "api",
@@ -3895,6 +3988,8 @@ export function ProjectDataListModal({
       });
       setFieldMapping(autoMap);
       setTagModeRows(restoredTagRows);
+      setImportSortField(restoredSortField);
+      setImportSortDirection(restoredSortDirection);
       setShowApiImportModal(false);
       setShowImportWizard(true);
       onNotification({
@@ -3921,13 +4016,22 @@ export function ProjectDataListModal({
     }
   };
 
-  // Build mapped items from uploaded file or API response + current fieldMapping
-  const mappedImportPreviewRows = useMemo(() => {
+  // Apply optional source-field sort BEFORE mapping so unmapped fields can still sort records
+  const sortedImportRecords = useMemo(() => {
     if (!importFileInfo) return [];
-    return mapSourceRecordsToProjectRows(importFileInfo.records, fieldMapping, importFileInfo.fields, {
+    return sortSourceRecords(importFileInfo.records, importSortField, importSortDirection, {
+      availableFields: importFileInfo.fields,
       useCurrentYearForDates: importFileInfo.format === "api" && apiUseCurrentYear,
     });
-  }, [importFileInfo, fieldMapping, activeLayers, project.name, apiUseCurrentYear]);
+  }, [importFileInfo, importSortField, importSortDirection, apiUseCurrentYear]);
+
+  // Build mapped items from sorted source records + current fieldMapping
+  const mappedImportPreviewRows = useMemo(() => {
+    if (!importFileInfo) return [];
+    return mapSourceRecordsToProjectRows(sortedImportRecords, fieldMapping, importFileInfo.fields, {
+      useCurrentYearForDates: importFileInfo.format === "api" && apiUseCurrentYear,
+    });
+  }, [importFileInfo, sortedImportRecords, fieldMapping, activeLayers, project.name, apiUseCurrentYear]);
 
   // Execute confirmed import (Live API loads into memory without DB save; CSV/JSON saves to DB)
   const handleConfirmImport = async () => {
@@ -3952,10 +4056,13 @@ export function ProjectDataListModal({
         loginUsername: apiLoginUsername,
         useCurrentYearForDates: apiUseCurrentYear,
         fieldMapping,
+        sortField: importSortField,
+        sortDirection: importSortDirection,
         autoLoadOnOpen: true,
       });
 
       const liveItems = toLiveProjectDataItems(mappedImportPreviewRows);
+      setLiveApiSortField(importSortField);
       setLiveApiSourceItems(liveItems);
       setLiveApiLoadError(null);
       setLiveApiUrlLabel(apiUrl.trim() || importFileInfo.fileName);
@@ -7602,13 +7709,114 @@ export function ProjectDataListModal({
                   );
                 })()}
 
+                {/* Sort Records By (Any Source Field, Asc/Desc) */}
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-4 py-3 space-y-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="w-7 h-7 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center justify-center shrink-0 mt-0.5">
+                        <ArrowUpDown size={14} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-bold text-slate-100">
+                            Sort Records By
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/80">
+                            Optional • Any {importFileInfo.format === "api" ? "API" : "CSV / JSON"} field
+                          </span>
+                          {importSortField && !Object.values(fieldMapping).includes(importSortField) && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                              Unmapped field
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Choose any source column (even if not mapped to a layer) and sort order before importing.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <select
+                        value={importSortField}
+                        onChange={e => setImportSortField(e.target.value)}
+                        aria-label="Sort records by source field"
+                        className={cn(
+                          "bg-slate-900 border rounded-lg px-2.5 py-1.5 text-xs outline-none transition-colors min-w-[190px] max-w-[240px]",
+                          importSortField
+                            ? "border-indigo-500/60 text-indigo-200 font-medium"
+                            : "border-slate-700 text-slate-400 focus:border-indigo-500"
+                        )}
+                      >
+                        <option value="">-- Original Order (No Sort) --</option>
+                        {importFileInfo.fields.map(f => (
+                          <option key={f} value={f}>
+                            {f}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-700 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setImportSortDirection("asc")}
+                          className={cn(
+                            "flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors",
+                            importSortDirection === "asc"
+                              ? "bg-indigo-600 text-white shadow-sm"
+                              : "text-slate-400 hover:text-slate-200"
+                          )}
+                          title="Sort ascending (A → Z, 0 → 9, oldest → newest)"
+                        >
+                          <ArrowUp size={12} />
+                          <span>Ascending</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setImportSortDirection("desc")}
+                          className={cn(
+                            "flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors",
+                            importSortDirection === "desc"
+                              ? "bg-indigo-600 text-white shadow-sm"
+                              : "text-slate-400 hover:text-slate-200"
+                          )}
+                          title="Sort descending (Z → A, 9 → 0, newest → oldest)"
+                        >
+                          <ArrowDown size={12} />
+                          <span>Descending</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {importSortField && (
+                    <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/80 text-[11px] text-slate-400">
+                      <span className="text-indigo-300 font-medium shrink-0">
+                        First sorted "{importSortField}" values:
+                      </span>
+                      <span className="font-mono text-slate-300 truncate">
+                        {sortedImportRecords
+                          .slice(0, 5)
+                          .map(r => r[importSortField] || "(empty)")
+                          .join("  →  ")}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
                 {/* Live Preview of Mapped Records */}
                 <div>
-                  <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
                       Mapped Data Preview (First {Math.min(5, mappedImportPreviewRows.length)} of{" "}
                       {mappedImportPreviewRows.length} rows)
                     </h4>
+                    {importSortField && (
+                      <span className="text-[11px] text-indigo-300 font-medium">
+                        Sorted by <span className="font-mono">{importSortField}</span> (
+                        {importSortDirection === "asc" ? "Ascending" : "Descending"})
+                      </span>
+                    )}
                   </div>
                   <div className="border border-slate-800 rounded-xl overflow-x-auto bg-slate-950/60">
                     <table className="w-full text-left text-[11px] border-collapse">
