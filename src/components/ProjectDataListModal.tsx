@@ -1019,7 +1019,7 @@ export function ProjectDataListModal({
   const highlightTimerRef = useRef<number | null>(null);
   const pendingJumpToLatestLiveRef = useRef(false);
   const dbFetchSeqRef = useRef(0);
-  const searchFetchMountedRef = useRef(false);
+  const prevSearchQueryRef = useRef("");
   const skipNextSearchFetchRef = useRef(false);
 
   const priceLayerIds = useMemo(
@@ -1741,6 +1741,8 @@ export function ProjectDataListModal({
     if (!cfg?.url?.trim() || !cfg.fieldMapping) return;
 
     const reqId = ++liveFetchIdRef.current;
+    // Cancel any in-flight DB data-list fetch so it cannot overwrite Live API records later
+    dbFetchSeqRef.current++;
     const trimmedUrl = cfg.url.trim();
     const shouldUseProxy = Boolean(dateOpts?.forceProxy ?? cfg.useProxy);
     const effectivePassword = apiLoginPassword || getSavedApiLoginPassword();
@@ -1922,6 +1924,10 @@ export function ProjectDataListModal({
       } else {
         applyLiveApiDateFilter(liveApiSourceItems, targetMode, opts.page === undefined || opts.page === "latest");
       }
+      return null;
+    }
+
+    if (!bypassLiveCheck && isLiveApiLoading) {
       return null;
     }
 
@@ -2147,7 +2153,7 @@ export function ProjectDataListModal({
       return;
     }
     hasUserChangedFilterRef.current = false;
-    searchFetchMountedRef.current = false;
+    prevSearchQueryRef.current = "";
     skipNextSearchFetchRef.current = false;
     pendingScrollRowIdRef.current = null;
     pendingJumpToLatestLiveRef.current = true;
@@ -2323,6 +2329,11 @@ export function ProjectDataListModal({
                 bypassLiveCheck: !shouldUseDbApi,
               });
             }
+          } else if (!savedApi && shouldUseDbApi && dbApi) {
+            // DB has an auto-load Live API config that wasn't cached locally yet
+            const targetFilter = hasUserChangedFilterRef.current ? dateFilterMode : effectiveFilter;
+            setDateFilterMode(targetFilter);
+            loadLiveDataFromApi(dbApi, { filterMode: targetFilter });
           } else if (
             dbApi &&
             savedApi &&
@@ -2626,10 +2637,9 @@ export function ProjectDataListModal({
   // Debounced server-side search in DB mode, or jump page in Live API mode
   useEffect(() => {
     if (!isOpen) return;
-    if (!searchFetchMountedRef.current) {
-      searchFetchMountedRef.current = true;
-      return;
-    }
+    if (prevSearchQueryRef.current === searchQuery) return;
+    prevSearchQueryRef.current = searchQuery;
+
     if (skipNextSearchFetchRef.current) {
       skipNextSearchFetchRef.current = false;
       return;
@@ -2644,7 +2654,8 @@ export function ProjectDataListModal({
       return;
     }
 
-    if (!isPrefsHydrated) return;
+    if (!isPrefsHydrated || isLiveApiLoading || liveApiLoadError) return;
+    if (hasValidApiAutoLoadConfig(getSavedApiConfig())) return;
 
     const timer = window.setTimeout(() => {
       void fetchProjectDataList({
@@ -2657,7 +2668,7 @@ export function ProjectDataListModal({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [searchQuery, isOpen, isPrefsHydrated, liveApiSourceItems]);
+  }, [searchQuery, isOpen, isPrefsHydrated, liveApiSourceItems, isLiveApiLoading, liveApiLoadError]);
 
   // In Live API mode (in-memory), jump automatically to the page containing the latest record on initial load/filter change
   useEffect(() => {
