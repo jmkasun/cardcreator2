@@ -1413,6 +1413,26 @@ export function ProjectDataListModal({
     }
   };
 
+  const getSavedApiLoginPassword = (): string => {
+    try {
+      return localStorage.getItem(`datalist_api_login_pwd_${project.id}`) || "";
+    } catch {
+      return "";
+    }
+  };
+
+  const saveBrowserApiLoginPassword = (pwd: string) => {
+    try {
+      if (pwd) {
+        localStorage.setItem(`datalist_api_login_pwd_${project.id}`, pwd);
+      } else {
+        localStorage.removeItem(`datalist_api_login_pwd_${project.id}`);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const persistApiConfigToDb = (cfg: SavedApiConfig) => {
     if (!project.id || project.id === "temp") return;
     fetch(`/api/projects/${encodeURIComponent(project.id)}/data-list/api-config`, {
@@ -1442,6 +1462,7 @@ export function ProjectDataListModal({
   };
 
   const applyHydratedApiConfigToState = (cfg: SavedApiConfig | null) => {
+    const savedPwd = getSavedApiLoginPassword();
     if (cfg) {
       setApiUrl(typeof cfg.url === "string" ? cfg.url : "");
       setApiMethod(cfg.method === "POST" ? "POST" : "GET");
@@ -1451,7 +1472,7 @@ export function ProjectDataListModal({
       setApiLoginEnabled(Boolean(cfg.loginEnabled));
       setApiLoginUrl(typeof cfg.loginUrl === "string" ? cfg.loginUrl : "");
       setApiLoginUsername(typeof cfg.loginUsername === "string" ? cfg.loginUsername : "");
-      setApiLoginPassword("");
+      setApiLoginPassword(savedPwd);
       setApiUseCurrentYear(Boolean(cfg.useCurrentYearForDates));
     } else {
       setApiUrl("");
@@ -1462,7 +1483,7 @@ export function ProjectDataListModal({
       setApiLoginEnabled(false);
       setApiLoginUrl("");
       setApiLoginUsername("");
-      setApiLoginPassword("");
+      setApiLoginPassword(savedPwd);
       setApiUseCurrentYear(false);
     }
   };
@@ -1701,11 +1722,12 @@ export function ProjectDataListModal({
         defaultLoginUrl = "";
       }
     }
+    const savedPwd = apiLoginPassword || getSavedApiLoginPassword();
     setApiReauthSource(source);
     setApiReauthReason(reasonMsg);
     setApiReauthLoginUrl(defaultLoginUrl);
     setApiReauthUsername((apiLoginUsername || saved?.loginUsername || "").trim());
-    setApiReauthPassword("");
+    setApiReauthPassword(savedPwd);
     setApiReauthError(null);
     setShowApiReauthPrompt(true);
   };
@@ -1721,7 +1743,8 @@ export function ProjectDataListModal({
     const reqId = ++liveFetchIdRef.current;
     const trimmedUrl = cfg.url.trim();
     const shouldUseProxy = Boolean(dateOpts?.forceProxy ?? cfg.useProxy);
-    const hasInMemoryPassword = Boolean(apiLoginPassword);
+    const effectivePassword = apiLoginPassword || getSavedApiLoginPassword();
+    const hasPassword = Boolean(effectivePassword);
 
     setIsLoading(true);
     setIsLiveApiLoading(true);
@@ -1736,11 +1759,11 @@ export function ProjectDataListModal({
           headers: Array.isArray(cfg.headers) ? cfg.headers : [],
           body: typeof cfg.body === "string" ? cfg.body : "",
           loginEnabled: Boolean(
-            cfg.loginEnabled && hasInMemoryPassword && (cfg.loginUsername?.trim() || apiLoginPassword)
+            cfg.loginEnabled && hasPassword && (cfg.loginUsername?.trim() || effectivePassword)
           ),
           loginUrl: cfg.loginUrl || "",
           loginUsername: cfg.loginUsername || "",
-          loginPassword: apiLoginPassword,
+          loginPassword: effectivePassword,
         },
         shouldUseProxy
       );
@@ -3624,6 +3647,10 @@ export function ProjectDataListModal({
     setApiFetchError(null);
     setApiFetchCanRetryProxy(false);
     setApiLoginStatus(null);
+    if (!apiLoginPassword) {
+      const savedPwd = getSavedApiLoginPassword();
+      if (savedPwd) setApiLoginPassword(savedPwd);
+    }
     setShowApiImportModal(true);
   };
 
@@ -3691,6 +3718,7 @@ export function ProjectDataListModal({
       if (cIdxHdr >= 0) nextHdrs[cIdxHdr] = { key: "Cookie", value: cookieStr };
       else nextHdrs.push({ key: "Cookie", value: cookieStr });
       setApiHeaders(nextHdrs);
+      saveBrowserApiLoginPassword(apiLoginPassword);
       saveProjectApiConfig({
         headers: nextHdrs,
         loginEnabled: true,
@@ -3719,6 +3747,7 @@ export function ProjectDataListModal({
       return;
     }
     setApiFetchError(null);
+    saveBrowserApiLoginPassword(apiLoginPassword);
     const nextSaved = saveProjectApiConfig({
       url: trimmedUrl,
       method: apiMethod,
@@ -3810,7 +3839,8 @@ export function ProjectDataListModal({
       setApiLoginEnabled(true);
       setApiLoginUrl(trimmedLoginUrl);
       setApiLoginUsername(apiReauthUsername.trim());
-      setApiLoginPassword("");
+      setApiLoginPassword(apiReauthPassword);
+      saveBrowserApiLoginPassword(apiReauthPassword);
       setApiLoginStatus(`Logged in • Cookie (${cookieStr.split("=")[0]}) applied as Request Header.`);
 
       const nextSaved = saveProjectApiConfig({
@@ -3823,7 +3853,6 @@ export function ProjectDataListModal({
 
       setShowApiReauthPrompt(false);
       setApiReauthError(null);
-      setApiReauthPassword("");
       onNotification({
         message: "Cookie captured and saved to project! Reloading API data...",
         type: "success",
@@ -3876,11 +3905,12 @@ export function ProjectDataListModal({
     }
 
     const activeHdrs = overrideHeaders ?? apiHeaders;
+    const effectivePassword = apiLoginPassword || getSavedApiLoginPassword();
     const shouldLoginFirst =
       !skipLoginStep &&
       apiLoginEnabled &&
       Boolean(apiLoginUrl.trim()) &&
-      Boolean(apiLoginUsername.trim() || apiLoginPassword);
+      Boolean(apiLoginUsername.trim() || effectivePassword);
 
     if (shouldLoginFirst) {
       try {
@@ -3900,7 +3930,8 @@ export function ProjectDataListModal({
     setApiFetchCanRetryProxy(false);
 
     try {
-      // Persist API settings to DB + localStorage (never persist password)
+      // Save password only in browser localStorage; persist API settings to DB + localStorage (without password)
+      saveBrowserApiLoginPassword(effectivePassword);
       const prevSavedForProxy = getSavedApiConfig() || {};
       saveProjectApiConfig({
         url: trimmedUrl,
@@ -3923,7 +3954,7 @@ export function ProjectDataListModal({
           loginEnabled: shouldLoginFirst,
           loginUrl: apiLoginUrl.trim(),
           loginUsername: apiLoginUsername,
-          loginPassword: apiLoginPassword,
+          loginPassword: effectivePassword,
         },
         effectiveUseProxy
       );
@@ -6967,6 +6998,8 @@ export function ProjectDataListModal({
                           </label>
                           <input
                             type="text"
+                            name="api-login-username"
+                            autoComplete="username"
                             value={apiLoginUsername}
                             onChange={e => setApiLoginUsername(e.target.value)}
                             placeholder="Username"
@@ -6974,13 +7007,26 @@ export function ProjectDataListModal({
                           />
                         </div>
                         <div className="space-y-1">
-                          <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                            Password
-                          </label>
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                              Password
+                            </label>
+                            {apiLoginPassword && (
+                              <span className="text-[10px] text-emerald-400/90 font-medium">
+                                Saved in browser
+                              </span>
+                            )}
+                          </div>
                           <input
                             type="password"
+                            name="api-login-password"
+                            autoComplete="current-password"
                             value={apiLoginPassword}
-                            onChange={e => setApiLoginPassword(e.target.value)}
+                            onChange={e => {
+                              const nextPwd = e.target.value;
+                              setApiLoginPassword(nextPwd);
+                              saveBrowserApiLoginPassword(nextPwd);
+                            }}
                             placeholder="Password"
                             className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 outline-none"
                           />
@@ -7251,6 +7297,8 @@ export function ProjectDataListModal({
                   </label>
                   <input
                     type="text"
+                    name="api-reauth-username"
+                    autoComplete="username"
                     value={apiReauthUsername}
                     onChange={e => setApiReauthUsername(e.target.value)}
                     placeholder="Enter username"
@@ -7260,11 +7308,20 @@ export function ProjectDataListModal({
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Password <span className="text-rose-400">*</span>
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Password <span className="text-rose-400">*</span>
+                    </label>
+                    {apiReauthPassword && (
+                      <span className="text-[10px] text-emerald-400/90 font-medium">
+                        Auto-filled from browser
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="password"
+                    name="api-reauth-password"
+                    autoComplete="current-password"
                     value={apiReauthPassword}
                     onChange={e => setApiReauthPassword(e.target.value)}
                     placeholder="Enter password"
