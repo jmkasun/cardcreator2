@@ -1134,7 +1134,7 @@ export function ProjectDataListModal({
   const [apiUrl, setApiUrl] = useState("");
   const [apiMethod, setApiMethod] = useState<"GET" | "POST">("GET");
   const [apiDataPath, setApiDataPath] = useState("");
-  const [apiHeaders, setApiHeaders] = useState<Array<{ key: string; value: string }>>([]);
+  const [apiHeaders, setApiHeaders] = useState<Array<{ key: string; value: string; isSecret?: boolean; preview?: string }>>([]);
   const [apiBody, setApiBody] = useState("");
   const [isFetchingApi, setIsFetchingApi] = useState(false);
   const [apiFetchError, setApiFetchError] = useState<string | null>(null);
@@ -1143,6 +1143,8 @@ export function ProjectDataListModal({
   const [apiLoginUrl, setApiLoginUrl] = useState("");
   const [apiLoginUsername, setApiLoginUsername] = useState("");
   const [apiLoginPassword, setApiLoginPassword] = useState("");
+  const [apiHasSavedPassword, setApiHasSavedPassword] = useState(false);
+  const [apiClearPasswordRequested, setApiClearPasswordRequested] = useState(false);
   const [apiUseCurrentYear, setApiUseCurrentYear] = useState(false);
   const [isLoggingInApi, setIsLoggingInApi] = useState(false);
   const [apiLoginStatus, setApiLoginStatus] = useState<string | null>(null);
@@ -1384,15 +1386,25 @@ export function ProjectDataListModal({
     };
   }, [isOpen, effectiveDefaultImageUrl]);
 
+  type ApiHeaderEntry = {
+    key: string;
+    value: string;
+    isSecret?: boolean;
+    preview?: string;
+  };
+
   type SavedApiConfig = {
     url?: string;
     method?: "GET" | "POST";
     dataPath?: string;
-    headers?: Array<{ key: string; value: string }>;
+    headers?: ApiHeaderEntry[];
     body?: string;
     loginEnabled?: boolean;
     loginUrl?: string;
     loginUsername?: string;
+    hasSavedPassword?: boolean;
+    loginPassword?: string;
+    clearLoginPassword?: boolean;
     useProxy?: boolean;
     useCurrentYearForDates?: boolean;
     fieldMapping?: Record<string, string>;
@@ -1400,6 +1412,44 @@ export function ProjectDataListModal({
     sortDirection?: "asc" | "desc";
     autoLoadOnOpen?: boolean;
     updatedAt?: number;
+  };
+
+  const maskSecretPreviewClient = (raw: string): string => {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (s.length <= 6) return "••••••";
+    return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+  };
+
+  const sanitizeApiConfigForLocalCache = (cfg: SavedApiConfig): SavedApiConfig => {
+    const clean: SavedApiConfig = { ...cfg };
+    const hadPwd = Boolean(clean.loginPassword) || (Boolean(clean.hasSavedPassword) && !clean.clearLoginPassword);
+    delete clean.loginPassword;
+    delete clean.clearLoginPassword;
+    clean.hasSavedPassword = hadPwd;
+
+    if (Array.isArray(clean.headers) && project.id && project.id !== "temp") {
+      clean.headers = clean.headers
+        .filter(h => Boolean(h?.key?.trim()))
+        .map(h => {
+          const val = typeof h.value === "string" ? h.value : "";
+          if (val) {
+            return {
+              key: h.key.trim(),
+              value: "",
+              isSecret: true,
+              preview: maskSecretPreviewClient(val),
+            };
+          }
+          return {
+            key: h.key.trim(),
+            value: "",
+            ...(h.isSecret ? { isSecret: true } : {}),
+            ...(h.preview ? { preview: h.preview } : {}),
+          };
+        });
+    }
+    return clean;
   };
 
   const getSavedApiConfig = (): SavedApiConfig | null => {
@@ -1413,56 +1463,68 @@ export function ProjectDataListModal({
     }
   };
 
-  const getSavedApiLoginPassword = (): string => {
+  const clearLegacyBrowserApiPassword = () => {
     try {
-      return localStorage.getItem(`datalist_api_login_pwd_${project.id}`) || "";
-    } catch {
-      return "";
-    }
-  };
-
-  const saveBrowserApiLoginPassword = (pwd: string) => {
-    try {
-      if (pwd) {
-        localStorage.setItem(`datalist_api_login_pwd_${project.id}`, pwd);
-      } else {
-        localStorage.removeItem(`datalist_api_login_pwd_${project.id}`);
-      }
+      localStorage.removeItem(`datalist_api_login_pwd_${project.id}`);
     } catch {
       // ignore storage errors
     }
   };
 
-  const persistApiConfigToDb = (cfg: SavedApiConfig) => {
-    if (!project.id || project.id === "temp") return;
-    fetch(`/api/projects/${encodeURIComponent(project.id)}/data-list/api-config`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ apiConfig: cfg }),
-    }).catch(() => {});
+  const persistApiConfigToDb = async (cfg: SavedApiConfig): Promise<SavedApiConfig | null> => {
+    if (!project.id || project.id === "temp") return null;
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}/data-list/api-config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiConfig: cfg }),
+      });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      const serverCfg =
+        data?.apiConfig && typeof data.apiConfig === "object"
+          ? (data.apiConfig as SavedApiConfig)
+          : null;
+      if (serverCfg) {
+        try {
+          localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(serverCfg));
+        } catch {
+          // ignore storage errors
+        }
+        setApiHasSavedPassword(Boolean(serverCfg.hasSavedPassword));
+        if (Array.isArray(serverCfg.headers)) {
+          setApiHeaders(serverCfg.headers);
+        }
+      }
+      return serverCfg;
+    } catch {
+      return null;
+    }
   };
 
-  const saveProjectApiConfig = (patch: Partial<SavedApiConfig>): SavedApiConfig => {
+  const saveProjectApiConfig = async (patch: Partial<SavedApiConfig>): Promise<SavedApiConfig> => {
     const prev = getSavedApiConfig() || {};
-    const next: SavedApiConfig = {
+    const dbPayload: SavedApiConfig = {
       ...prev,
       ...patch,
       updatedAt: Date.now(),
     };
-    delete (next as Record<string, unknown>).loginPassword;
+    const localSanitized = sanitizeApiConfigForLocalCache(dbPayload);
 
     try {
-      localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(next));
+      localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(localSanitized));
     } catch {
       // ignore storage errors
     }
 
-    persistApiConfigToDb(next);
-    return next;
+    const serverCfg = await persistApiConfigToDb(dbPayload);
+    return serverCfg || localSanitized;
   };
 
   const applyHydratedApiConfigToState = (cfg: SavedApiConfig | null) => {
-    const savedPwd = getSavedApiLoginPassword();
+    clearLegacyBrowserApiPassword();
+    setApiClearPasswordRequested(false);
+    setApiLoginPassword("");
     if (cfg) {
       setApiUrl(typeof cfg.url === "string" ? cfg.url : "");
       setApiMethod(cfg.method === "POST" ? "POST" : "GET");
@@ -1472,7 +1534,7 @@ export function ProjectDataListModal({
       setApiLoginEnabled(Boolean(cfg.loginEnabled));
       setApiLoginUrl(typeof cfg.loginUrl === "string" ? cfg.loginUrl : "");
       setApiLoginUsername(typeof cfg.loginUsername === "string" ? cfg.loginUsername : "");
-      setApiLoginPassword(savedPwd);
+      setApiHasSavedPassword(Boolean(cfg.hasSavedPassword));
       setApiUseCurrentYear(Boolean(cfg.useCurrentYearForDates));
     } else {
       setApiUrl("");
@@ -1483,7 +1545,7 @@ export function ProjectDataListModal({
       setApiLoginEnabled(false);
       setApiLoginUrl("");
       setApiLoginUsername("");
-      setApiLoginPassword(savedPwd);
+      setApiHasSavedPassword(false);
       setApiUseCurrentYear(false);
     }
   };
@@ -1620,45 +1682,55 @@ export function ProjectDataListModal({
     cfg: {
       url: string;
       method: "GET" | "POST";
-      headers: Array<{ key: string; value: string }>;
+      headers: ApiHeaderEntry[];
       body: string;
       loginEnabled?: boolean;
       loginUrl?: string;
       loginUsername?: string;
       loginPassword?: string;
+      useSavedPassword?: boolean;
     },
     useServerProxy = false
-  ): Promise<{ rawText: string; usedProxy: boolean; capturedCookie?: string }> => {
+  ): Promise<{
+    rawText: string;
+    usedProxy: boolean;
+    capturedCookie?: string;
+    capturedCookiePreview?: string;
+    apiConfig?: SavedApiConfig;
+  }> => {
     const trimmedUrl = cfg.url.trim();
+    const hdrList = Array.isArray(cfg.headers) ? cfg.headers : [];
     const headersObj: Record<string, string> = {};
-    (cfg.headers || []).forEach(h => {
+    hdrList.forEach(h => {
       const k = h.key.trim();
-      if (k) headersObj[k] = h.value;
+      if (k && h.value) headersObj[k] = h.value;
     });
-    const hasCookieHeader = Object.keys(headersObj).some(k => k.toLowerCase() === "cookie");
+    const hasCookieHeader = hdrList.some(h => h.key.trim().toLowerCase() === "cookie");
+    const hasSecretHeaders = hdrList.some(h => Boolean(h.isSecret && !h.value));
     const shouldLoginFirst =
       Boolean(cfg.loginEnabled) &&
       Boolean(cfg.loginUrl?.trim()) &&
-      Boolean(cfg.loginUsername?.trim() || cfg.loginPassword);
+      Boolean(cfg.loginUsername?.trim() || cfg.loginPassword || cfg.useSavedPassword);
 
-    // Browsers disallow setting Cookie headers and reading HttpOnly Set-Cookie in window.fetch(),
-    // so route through /api/proxy-fetch whenever login-cookie capture or a Cookie header is used.
-    const effectiveUseProxy = useServerProxy || shouldLoginFirst || hasCookieHeader;
+    // Route through /api/proxy-fetch whenever login-cookie capture, encrypted DB headers, or a Cookie header is used.
+    const effectiveUseProxy = useServerProxy || shouldLoginFirst || hasCookieHeader || hasSecretHeaders;
 
     if (effectiveUseProxy) {
       const proxyRes = await fetch("/api/proxy-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          projectId: project.id,
           url: trimmedUrl,
           method: cfg.method,
-          headers: headersObj,
+          headers: hdrList,
           body: cfg.method === "POST" ? (cfg.body || "").trim() : undefined,
           login: shouldLoginFirst
             ? {
                 url: cfg.loginUrl!.trim(),
                 username: cfg.loginUsername || "",
                 password: cfg.loginPassword || "",
+                useSavedPassword: Boolean(cfg.useSavedPassword && !cfg.loginPassword),
               }
             : undefined,
         }),
@@ -1679,6 +1751,13 @@ export function ProjectDataListModal({
         rawText: String(proxyPayload.body || ""),
         usedProxy: true,
         capturedCookie: proxyPayload.capturedCookie ? String(proxyPayload.capturedCookie) : undefined,
+        capturedCookiePreview: proxyPayload.capturedCookiePreview
+          ? String(proxyPayload.capturedCookiePreview)
+          : undefined,
+        apiConfig:
+          proxyPayload.apiConfig && typeof proxyPayload.apiConfig === "object"
+            ? (proxyPayload.apiConfig as SavedApiConfig)
+            : undefined,
       };
     }
 
@@ -1722,12 +1801,11 @@ export function ProjectDataListModal({
         defaultLoginUrl = "";
       }
     }
-    const savedPwd = apiLoginPassword || getSavedApiLoginPassword();
     setApiReauthSource(source);
     setApiReauthReason(reasonMsg);
     setApiReauthLoginUrl(defaultLoginUrl);
     setApiReauthUsername((apiLoginUsername || saved?.loginUsername || "").trim());
-    setApiReauthPassword(savedPwd);
+    setApiReauthPassword(apiLoginPassword || "");
     setApiReauthError(null);
     setShowApiReauthPrompt(true);
   };
@@ -1745,8 +1823,8 @@ export function ProjectDataListModal({
     dbFetchSeqRef.current++;
     const trimmedUrl = cfg.url.trim();
     const shouldUseProxy = Boolean(dateOpts?.forceProxy ?? cfg.useProxy);
-    const effectivePassword = apiLoginPassword || getSavedApiLoginPassword();
-    const hasPassword = Boolean(effectivePassword);
+    const directPassword = apiLoginPassword || "";
+    const hasSavedPwd = Boolean(cfg.hasSavedPassword ?? (apiHasSavedPassword && !apiClearPasswordRequested));
 
     setIsLoading(true);
     setIsLiveApiLoading(true);
@@ -1761,24 +1839,37 @@ export function ProjectDataListModal({
           headers: Array.isArray(cfg.headers) ? cfg.headers : [],
           body: typeof cfg.body === "string" ? cfg.body : "",
           loginEnabled: Boolean(
-            cfg.loginEnabled && hasPassword && (cfg.loginUsername?.trim() || effectivePassword)
+            cfg.loginEnabled &&
+              (directPassword || hasSavedPwd) &&
+              (cfg.loginUsername?.trim() || directPassword || hasSavedPwd)
           ),
           loginUrl: cfg.loginUrl || "",
           loginUsername: cfg.loginUsername || "",
-          loginPassword: effectivePassword,
+          loginPassword: directPassword,
+          useSavedPassword: Boolean(!directPassword && hasSavedPwd),
         },
         shouldUseProxy
       );
 
       if (reqId !== liveFetchIdRef.current) return;
 
-      if (result.capturedCookie) {
+      if (result.apiConfig) {
+        try {
+          localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(result.apiConfig));
+        } catch {
+          // ignore storage errors
+        }
+        setApiHasSavedPassword(Boolean(result.apiConfig.hasSavedPassword));
+        if (Array.isArray(result.apiConfig.headers)) {
+          setApiHeaders(result.apiConfig.headers);
+        }
+      } else if (result.capturedCookie) {
         upsertCookieHeader(result.capturedCookie);
         const nextHdrs = Array.isArray(cfg.headers) ? [...cfg.headers] : [];
         const cIdx = nextHdrs.findIndex(h => h.key.trim().toLowerCase() === "cookie");
         if (cIdx >= 0) nextHdrs[cIdx] = { key: "Cookie", value: result.capturedCookie };
         else nextHdrs.push({ key: "Cookie", value: result.capturedCookie });
-        saveProjectApiConfig({ headers: nextHdrs });
+        void saveProjectApiConfig({ headers: nextHdrs });
       }
 
       if (!result.rawText.trim()) {
@@ -1809,7 +1900,7 @@ export function ProjectDataListModal({
       const liveItems = toLiveProjectDataItems(mappedRows);
 
       if (shouldUseProxy && !cfg.useProxy) {
-        saveProjectApiConfig({ useProxy: true });
+        void saveProjectApiConfig({ useProxy: true });
       }
 
       setLiveApiSortField(effectiveSortField);
@@ -2218,6 +2309,7 @@ export function ProjectDataListModal({
     }
     setDateFilterMode(initialDefaultFilter);
 
+    clearLegacyBrowserApiPassword();
     const savedApi = getSavedApiConfig();
     applyHydratedApiConfigToState(savedApi);
 
@@ -2275,6 +2367,9 @@ export function ProjectDataListModal({
               : null;
 
           const shouldUseDbApi = Boolean(dbApi && hasValidApiAutoLoadConfig(dbApi));
+          const hasUnmaskedLocalHeader = Boolean(
+            savedApi?.headers?.some(h => typeof h?.value === "string" && h.value.length > 0)
+          );
           if (!savedApi && dbApi) {
             try {
               localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(dbApi));
@@ -2284,8 +2379,14 @@ export function ProjectDataListModal({
             applyHydratedApiConfigToState(dbApi);
           } else if (savedApi && !dbApi) {
             // Backfill DB once with existing local API settings so other browsers receive it
-            persistApiConfigToDb({ ...savedApi, updatedAt: savedApi.updatedAt || Date.now() });
-          } else if (dbApi && savedApi && Number(dbApi.updatedAt || 0) > Number(savedApi.updatedAt || 0)) {
+            void persistApiConfigToDb({ ...savedApi, updatedAt: savedApi.updatedAt || Date.now() });
+          } else if (
+            dbApi &&
+            savedApi &&
+            (Number(dbApi.updatedAt || 0) >= Number(savedApi.updatedAt || 0) ||
+              (dbApi.hasSavedPassword && !savedApi.hasSavedPassword) ||
+              hasUnmaskedLocalHeader)
+          ) {
             try {
               localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(dbApi));
             } catch {
@@ -3655,28 +3756,35 @@ export function ProjectDataListModal({
   };
 
   const openApiImportModal = () => {
+    clearLegacyBrowserApiPassword();
     setApiFetchError(null);
     setApiFetchCanRetryProxy(false);
     setApiLoginStatus(null);
-    if (!apiLoginPassword) {
-      const savedPwd = getSavedApiLoginPassword();
-      if (savedPwd) setApiLoginPassword(savedPwd);
-    }
+    setApiClearPasswordRequested(false);
     setShowApiImportModal(true);
   };
 
   // Helper to insert or update a Cookie header row in apiHeaders
-  const upsertCookieHeader = (cookieValue: string) => {
+  const upsertCookieHeader = (cookieEntry: string | { value: string; isSecret?: boolean; preview?: string }) => {
+    const nextCookie: ApiHeaderEntry =
+      typeof cookieEntry === "string"
+        ? { key: "Cookie", value: cookieEntry }
+        : {
+            key: "Cookie",
+            value: cookieEntry.value,
+            ...(cookieEntry.isSecret ? { isSecret: true } : {}),
+            ...(cookieEntry.preview ? { preview: cookieEntry.preview } : {}),
+          };
     setApiHeaders(prev => {
       const idx = prev.findIndex(h => h.key.trim().toLowerCase() === "cookie");
       if (idx >= 0) {
-        return prev.map((h, i) => (i === idx ? { key: "Cookie", value: cookieValue } : h));
+        return prev.map((h, i) => (i === idx ? nextCookie : h));
       }
-      return [...prev, { key: "Cookie", value: cookieValue }];
+      return [...prev, nextCookie];
     });
   };
 
-  // Authenticate against loginUrl, extract Set-Cookie, and store it in the Cookie request header
+  // Authenticate against loginUrl, extract Set-Cookie, encrypt & store it in the DB
   const handleApiLoginOnly = async () => {
     const trimmedLoginUrl = apiLoginUrl.trim();
     if (!trimmedLoginUrl) {
@@ -3694,16 +3802,20 @@ export function ProjectDataListModal({
     setApiFetchError(null);
     setApiLoginStatus(null);
 
+    const useSavedPwd = Boolean(!apiLoginPassword && apiHasSavedPassword && !apiClearPasswordRequested);
+
     try {
       const res = await fetch("/api/proxy-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          projectId: project.id,
           loginOnly: true,
           login: {
             url: trimmedLoginUrl,
             username: apiLoginUsername,
             password: apiLoginPassword,
+            useSavedPassword: useSavedPwd,
           },
         }),
       });
@@ -3719,27 +3831,51 @@ export function ProjectDataListModal({
         );
       }
 
-      const cookieStr = typeof payload.capturedCookie === "string" ? payload.capturedCookie.trim() : "";
-      if (!cookieStr) {
+      const cookiePreview =
+        typeof payload.capturedCookiePreview === "string" ? payload.capturedCookiePreview.trim() : "";
+      const rawCookieStr = typeof payload.capturedCookie === "string" ? payload.capturedCookie.trim() : "";
+      const serverApiCfg =
+        payload.apiConfig && typeof payload.apiConfig === "object"
+          ? (payload.apiConfig as SavedApiConfig)
+          : null;
+
+      if (!cookiePreview && !rawCookieStr) {
         throw new Error("Login succeeded, but the server did not return a Set-Cookie header.");
       }
 
-      const nextHdrs = [...apiHeaders];
+      const nextHdrs: ApiHeaderEntry[] = [...apiHeaders];
+      const serverCookieEntry = serverApiCfg?.headers?.find(h => h.key.trim().toLowerCase() === "cookie");
+      const nextCookieRow: ApiHeaderEntry = serverCookieEntry || {
+        key: "Cookie",
+        value: rawCookieStr,
+        ...(project.id && project.id !== "temp"
+          ? { isSecret: true, preview: cookiePreview }
+          : {}),
+      };
       const cIdxHdr = nextHdrs.findIndex(h => h.key.trim().toLowerCase() === "cookie");
-      if (cIdxHdr >= 0) nextHdrs[cIdxHdr] = { key: "Cookie", value: cookieStr };
-      else nextHdrs.push({ key: "Cookie", value: cookieStr });
-      setApiHeaders(nextHdrs);
-      saveBrowserApiLoginPassword(apiLoginPassword);
-      saveProjectApiConfig({
+      if (cIdxHdr >= 0) nextHdrs[cIdxHdr] = nextCookieRow;
+      else nextHdrs.push(nextCookieRow);
+
+      const savedCfg = await saveProjectApiConfig({
         headers: nextHdrs,
         loginEnabled: true,
         loginUrl: trimmedLoginUrl,
         loginUsername: apiLoginUsername,
         useProxy: true,
+        ...(apiLoginPassword ? { loginPassword: apiLoginPassword } : {}),
       });
+      if (savedCfg.hasSavedPassword) {
+        setApiLoginPassword("");
+        setApiClearPasswordRequested(false);
+      }
+      setApiHeaders(Array.isArray(savedCfg.headers) ? savedCfg.headers : nextHdrs);
 
-      setApiLoginStatus(`Cookie captured (${cookieStr.split("=")[0]}) and saved to project headers.`);
-      onNotification({ message: "Login successful! Auth cookie saved to project headers.", type: "success" });
+      setApiLoginStatus(
+        cookiePreview
+          ? `Cookie captured (${cookiePreview}), encrypted & saved to DB.`
+          : `Cookie captured (${rawCookieStr.split("=")[0]}) and saved.`
+      );
+      onNotification({ message: "Login successful! Credentials encrypted & saved to DB.", type: "success" });
     } catch (err) {
       setApiFetchError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -3747,7 +3883,7 @@ export function ProjectDataListModal({
     }
   };
 
-  const handleSaveApiConfigOnly = () => {
+  const handleSaveApiConfigOnly = async () => {
     const trimmedUrl = apiUrl.trim();
     if (!trimmedUrl) {
       setApiFetchError("Please enter an API URL");
@@ -3758,8 +3894,7 @@ export function ProjectDataListModal({
       return;
     }
     setApiFetchError(null);
-    saveBrowserApiLoginPassword(apiLoginPassword);
-    const nextSaved = saveProjectApiConfig({
+    const nextSaved = await saveProjectApiConfig({
       url: trimmedUrl,
       method: apiMethod,
       dataPath: apiDataPath.trim(),
@@ -3769,12 +3904,18 @@ export function ProjectDataListModal({
       loginUrl: apiLoginUrl.trim(),
       loginUsername: apiLoginUsername,
       useCurrentYearForDates: apiUseCurrentYear,
+      ...(apiLoginPassword ? { loginPassword: apiLoginPassword } : {}),
+      ...(apiClearPasswordRequested ? { clearLoginPassword: true } : {}),
     });
+    if (nextSaved.hasSavedPassword) {
+      setApiLoginPassword("");
+    }
+    setApiClearPasswordRequested(false);
     if (hasValidApiAutoLoadConfig(nextSaved)) {
       void loadLiveDataFromApi(nextSaved, { filterMode: dateFilterMode });
     }
     onNotification({
-      message: "API endpoint, login details & headers saved to project database!",
+      message: "API endpoint, encrypted credentials & headers saved to project database!",
       type: "success",
     });
   };
@@ -3797,7 +3938,8 @@ export function ProjectDataListModal({
       setApiReauthError("Please enter your username");
       return;
     }
-    if (!apiReauthPassword) {
+    const useSavedPwd = Boolean(!apiReauthPassword && apiHasSavedPassword && !apiClearPasswordRequested);
+    if (!apiReauthPassword && !useSavedPwd) {
       setApiReauthError("Please enter your password");
       return;
     }
@@ -3810,11 +3952,13 @@ export function ProjectDataListModal({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          projectId: project.id,
           loginOnly: true,
           login: {
             url: trimmedLoginUrl,
             username: apiReauthUsername.trim(),
             password: apiReauthPassword,
+            useSavedPassword: useSavedPwd,
           },
         }),
       });
@@ -3830,42 +3974,66 @@ export function ProjectDataListModal({
         );
       }
 
-      const cookieStr = typeof payload.capturedCookie === "string" ? payload.capturedCookie.trim() : "";
-      if (!cookieStr) {
+      const cookiePreview =
+        typeof payload.capturedCookiePreview === "string" ? payload.capturedCookiePreview.trim() : "";
+      const rawCookieStr = typeof payload.capturedCookie === "string" ? payload.capturedCookie.trim() : "";
+      const serverApiCfg =
+        payload.apiConfig && typeof payload.apiConfig === "object"
+          ? (payload.apiConfig as SavedApiConfig)
+          : null;
+
+      if (!cookiePreview && !rawCookieStr) {
         throw new Error("Login succeeded, but no Set-Cookie header was returned.");
       }
 
       const prevSaved = getSavedApiConfig() || {};
-      const baseHeaders =
+      const baseHeaders: ApiHeaderEntry[] =
         apiHeaders.length > 0
           ? [...apiHeaders]
           : Array.isArray(prevSaved.headers)
           ? [...prevSaved.headers]
           : [];
+      const serverCookieEntry = serverApiCfg?.headers?.find(h => h.key.trim().toLowerCase() === "cookie");
+      const nextCookieRow: ApiHeaderEntry = serverCookieEntry || {
+        key: "Cookie",
+        value: rawCookieStr,
+        ...(project.id && project.id !== "temp"
+          ? { isSecret: true, preview: cookiePreview }
+          : {}),
+      };
       const cIdx = baseHeaders.findIndex(h => h.key.trim().toLowerCase() === "cookie");
-      if (cIdx >= 0) baseHeaders[cIdx] = { key: "Cookie", value: cookieStr };
-      else baseHeaders.push({ key: "Cookie", value: cookieStr });
+      if (cIdx >= 0) baseHeaders[cIdx] = nextCookieRow;
+      else baseHeaders.push(nextCookieRow);
 
-      setApiHeaders(baseHeaders);
       setApiLoginEnabled(true);
       setApiLoginUrl(trimmedLoginUrl);
       setApiLoginUsername(apiReauthUsername.trim());
-      setApiLoginPassword(apiReauthPassword);
-      saveBrowserApiLoginPassword(apiReauthPassword);
-      setApiLoginStatus(`Logged in • Cookie (${cookieStr.split("=")[0]}) applied as Request Header.`);
+      setApiLoginStatus(
+        cookiePreview
+          ? `Logged in • Cookie (${cookiePreview}) encrypted & saved in DB.`
+          : `Logged in • Cookie (${rawCookieStr.split("=")[0]}) applied as Request Header.`
+      );
 
-      const nextSaved = saveProjectApiConfig({
+      const nextSaved = await saveProjectApiConfig({
         headers: baseHeaders,
         loginEnabled: true,
         loginUrl: trimmedLoginUrl,
         loginUsername: apiReauthUsername.trim(),
         useProxy: true,
+        ...(apiReauthPassword ? { loginPassword: apiReauthPassword } : {}),
       });
+      if (nextSaved.hasSavedPassword) {
+        setApiLoginPassword("");
+        setApiReauthPassword("");
+        setApiClearPasswordRequested(false);
+      }
+      const syncedHeaders = Array.isArray(nextSaved.headers) ? nextSaved.headers : baseHeaders;
+      setApiHeaders(syncedHeaders);
 
       setShowApiReauthPrompt(false);
       setApiReauthError(null);
       onNotification({
-        message: "Cookie captured and saved to project! Reloading API data...",
+        message: "Cookie encrypted & saved to project DB! Reloading API data...",
         type: "success",
       });
 
@@ -3875,7 +4043,7 @@ export function ProjectDataListModal({
           forceProxy: true,
         });
       } else {
-        await handleFetchApiData(undefined, true, baseHeaders, true);
+        await handleFetchApiData(undefined, true, syncedHeaders, true);
       }
     } catch (err) {
       setApiReauthError(err instanceof Error ? err.message : String(err));
@@ -3884,11 +4052,11 @@ export function ProjectDataListModal({
     }
   };
 
-  // Call external/configured JSON API from the front end (auto-using /api/proxy-fetch when login or Cookie header is needed)
+  // Call external/configured JSON API from the front end (auto-using /api/proxy-fetch when login or encrypted DB secrets are needed)
   const handleFetchApiData = async (
     e?: React.FormEvent,
     useServerProxy = false,
-    overrideHeaders?: Array<{ key: string; value: string }>,
+    overrideHeaders?: ApiHeaderEntry[],
     skipLoginStep = false
   ) => {
     if (e) e.preventDefault();
@@ -3916,12 +4084,13 @@ export function ProjectDataListModal({
     }
 
     const activeHdrs = overrideHeaders ?? apiHeaders;
-    const effectivePassword = apiLoginPassword || getSavedApiLoginPassword();
+    const directPassword = apiLoginPassword || "";
+    const hasSavedPwd = Boolean(apiHasSavedPassword && !apiClearPasswordRequested);
     const shouldLoginFirst =
       !skipLoginStep &&
       apiLoginEnabled &&
       Boolean(apiLoginUrl.trim()) &&
-      Boolean(apiLoginUsername.trim() || effectivePassword);
+      Boolean(apiLoginUsername.trim() || directPassword || hasSavedPwd);
 
     if (shouldLoginFirst) {
       try {
@@ -3934,17 +4103,17 @@ export function ProjectDataListModal({
     }
 
     const hasCookieHeader = activeHdrs.some(h => h.key.trim().toLowerCase() === "cookie");
-    const effectiveUseProxy = useServerProxy || shouldLoginFirst || hasCookieHeader;
+    const hasSecretHeaders = activeHdrs.some(h => Boolean(h.isSecret && !h.value));
+    const effectiveUseProxy = useServerProxy || shouldLoginFirst || hasCookieHeader || hasSecretHeaders;
 
     setIsFetchingApi(true);
     setApiFetchError(null);
     setApiFetchCanRetryProxy(false);
 
     try {
-      // Save password only in browser localStorage; persist API settings to DB + localStorage (without password)
-      saveBrowserApiLoginPassword(effectivePassword);
+      // Encrypt & persist API settings (password + secret headers) to DB before calling proxy
       const prevSavedForProxy = getSavedApiConfig() || {};
-      saveProjectApiConfig({
+      const savedBeforeFetch = await saveProjectApiConfig({
         url: trimmedUrl,
         method: apiMethod,
         dataPath: apiDataPath.trim(),
@@ -3954,34 +4123,60 @@ export function ProjectDataListModal({
         loginUrl: apiLoginUrl.trim(),
         loginUsername: apiLoginUsername,
         useProxy: useServerProxy ? true : prevSavedForProxy.useProxy,
+        ...(directPassword ? { loginPassword: directPassword } : {}),
+        ...(apiClearPasswordRequested ? { clearLoginPassword: true } : {}),
       });
+      if (savedBeforeFetch.hasSavedPassword) {
+        setApiLoginPassword("");
+      }
+      setApiClearPasswordRequested(false);
+
+      const headersForRequest =
+        Array.isArray(savedBeforeFetch.headers) && project.id && project.id !== "temp"
+          ? savedBeforeFetch.headers
+          : activeHdrs;
 
       const result = await executeExternalApiRequest(
         {
           url: trimmedUrl,
           method: apiMethod,
-          headers: activeHdrs,
+          headers: headersForRequest,
           body: apiBody,
           loginEnabled: shouldLoginFirst,
           loginUrl: apiLoginUrl.trim(),
           loginUsername: apiLoginUsername,
-          loginPassword: effectivePassword,
+          loginPassword: "",
+          useSavedPassword: Boolean(savedBeforeFetch.hasSavedPassword || directPassword || hasSavedPwd),
         },
         effectiveUseProxy
       );
 
-      let mergedHdrs = activeHdrs;
-      if (result.capturedCookie) {
+      if (result.apiConfig) {
+        try {
+          localStorage.setItem(`datalist_api_config_${project.id}`, JSON.stringify(result.apiConfig));
+        } catch {
+          // ignore storage errors
+        }
+        setApiHasSavedPassword(Boolean(result.apiConfig.hasSavedPassword));
+        if (Array.isArray(result.apiConfig.headers)) {
+          setApiHeaders(result.apiConfig.headers);
+        }
+        if (result.capturedCookiePreview) {
+          setApiLoginStatus(
+            `Logged in • Cookie (${result.capturedCookiePreview}) encrypted & saved in DB.`
+          );
+        }
+      } else if (result.capturedCookie) {
         const captured = result.capturedCookie;
         upsertCookieHeader(captured);
-        mergedHdrs = [...activeHdrs];
+        const mergedHdrs = [...headersForRequest];
         const cIdx = mergedHdrs.findIndex(h => h.key.trim().toLowerCase() === "cookie");
         if (cIdx >= 0) mergedHdrs[cIdx] = { key: "Cookie", value: captured };
         else mergedHdrs.push({ key: "Cookie", value: captured });
         setApiLoginStatus(
           `Logged in • Cookie (${captured.split("=")[0]}) applied as Request Header.`
         );
-        saveProjectApiConfig({ headers: mergedHdrs });
+        void saveProjectApiConfig({ headers: mergedHdrs });
       }
 
       const rawText = result.rawText;
@@ -4087,7 +4282,7 @@ export function ProjectDataListModal({
 
     // Live API Mode: keep records in memory & save API config to DB (no data rows in DB)
     if (importFileInfo.format === "api") {
-      saveProjectApiConfig({
+      void saveProjectApiConfig({
         url: apiUrl.trim() || importFileInfo.fileName,
         method: apiMethod,
         dataPath: apiDataPath.trim(),
@@ -4101,7 +4296,11 @@ export function ProjectDataListModal({
         sortField: importSortField,
         sortDirection: importSortDirection,
         autoLoadOnOpen: true,
+        ...(apiLoginPassword ? { loginPassword: apiLoginPassword } : {}),
+        ...(apiClearPasswordRequested ? { clearLoginPassword: true } : {}),
       });
+      if (apiLoginPassword) setApiLoginPassword("");
+      setApiClearPasswordRequested(false);
 
       const liveItems = toLiveProjectDataItems(mappedImportPreviewRows);
       setLiveApiSortField(importSortField);
@@ -7022,11 +7221,33 @@ export function ProjectDataListModal({
                             <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                               Password
                             </label>
-                            {apiLoginPassword && (
-                              <span className="text-[10px] text-emerald-400/90 font-medium">
-                                Saved in browser
+                            {apiLoginPassword ? (
+                              <span className="text-[10px] text-sky-400/90 font-medium">
+                                Will encrypt &amp; save to DB
                               </span>
-                            )}
+                            ) : apiHasSavedPassword && !apiClearPasswordRequested ? (
+                              <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-400/90 font-medium">
+                                <span>Encrypted in DB</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setApiClearPasswordRequested(true)}
+                                  className="text-slate-400 hover:text-rose-400 underline"
+                                >
+                                  Clear
+                                </button>
+                              </span>
+                            ) : apiClearPasswordRequested ? (
+                              <span className="inline-flex items-center gap-1.5 text-[10px] text-amber-400 font-medium">
+                                <span>Will remove saved password</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setApiClearPasswordRequested(false)}
+                                  className="text-sky-400 hover:text-sky-300 underline"
+                                >
+                                  Undo
+                                </button>
+                              </span>
+                            ) : null}
                           </div>
                           <input
                             type="password"
@@ -7036,9 +7257,13 @@ export function ProjectDataListModal({
                             onChange={e => {
                               const nextPwd = e.target.value;
                               setApiLoginPassword(nextPwd);
-                              saveBrowserApiLoginPassword(nextPwd);
+                              if (nextPwd) setApiClearPasswordRequested(false);
                             }}
-                            placeholder="Password"
+                            placeholder={
+                              apiHasSavedPassword && !apiClearPasswordRequested
+                                ? "•••••••• (Encrypted in DB)"
+                                : "Password"
+                            }
                             className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 outline-none"
                           />
                         </div>
@@ -7104,40 +7329,63 @@ export function ProjectDataListModal({
                   </div>
                   {apiHeaders.length > 0 && (
                     <div className="space-y-2 bg-slate-950/60 border border-slate-800 rounded-xl p-2.5">
-                      {apiHeaders.map((hdr, idx) => (
-                        <div key={idx} className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={hdr.key}
-                            onChange={e =>
-                              setApiHeaders(prev =>
-                                prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item))
-                              )
-                            }
-                            placeholder="Header name (e.g. Authorization)"
-                            className="w-2/5 bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono outline-none"
-                          />
-                          <input
-                            type="text"
-                            value={hdr.value}
-                            onChange={e =>
-                              setApiHeaders(prev =>
-                                prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item))
-                              )
-                            }
-                            placeholder="Header value (e.g. Bearer token)"
-                            className="flex-1 bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setApiHeaders(prev => prev.filter((_, i) => i !== idx))}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10"
-                            title="Remove header"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      ))}
+                      {apiHeaders.map((hdr, idx) => {
+                        const isEncryptedStored = Boolean(hdr.isSecret && !hdr.value);
+                        return (
+                          <div key={idx} className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={hdr.key}
+                              onChange={e =>
+                                setApiHeaders(prev =>
+                                  prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item))
+                                )
+                              }
+                              placeholder="Header name (e.g. Authorization)"
+                              className="w-2/5 bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono outline-none"
+                            />
+                            <div className="relative flex-1 flex items-center">
+                              {isEncryptedStored && (
+                                <Lock
+                                  size={11}
+                                  className="absolute left-2.5 text-emerald-400 pointer-events-none"
+                                  title="Encrypted in DB"
+                                />
+                              )}
+                              <input
+                                type="text"
+                                value={hdr.value}
+                                onChange={e =>
+                                  setApiHeaders(prev =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, value: e.target.value, isSecret: false, preview: undefined }
+                                        : item
+                                    )
+                                  )
+                                }
+                                placeholder={
+                                  isEncryptedStored
+                                    ? `Encrypted in DB (${hdr.preview || "saved"})`
+                                    : "Header value (e.g. Bearer token)"
+                                }
+                                className={cn(
+                                  "w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-lg py-1.5 text-xs text-slate-200 font-mono outline-none pr-2.5",
+                                  isEncryptedStored ? "pl-7 placeholder-emerald-400/75 border-emerald-500/30" : "pl-2.5"
+                                )}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setApiHeaders(prev => prev.filter((_, i) => i !== idx))}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10"
+                              title="Remove header"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -7321,11 +7569,14 @@ export function ProjectDataListModal({
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Password <span className="text-rose-400">*</span>
+                      Password{" "}
+                      {!(apiHasSavedPassword && !apiClearPasswordRequested) && (
+                        <span className="text-rose-400">*</span>
+                      )}
                     </label>
-                    {apiReauthPassword && (
+                    {apiHasSavedPassword && !apiClearPasswordRequested && !apiReauthPassword && (
                       <span className="text-[10px] text-emerald-400/90 font-medium">
-                        Auto-filled from browser
+                        Encrypted in DB
                       </span>
                     )}
                   </div>
@@ -7335,7 +7586,11 @@ export function ProjectDataListModal({
                     autoComplete="current-password"
                     value={apiReauthPassword}
                     onChange={e => setApiReauthPassword(e.target.value)}
-                    placeholder="Enter password"
+                    placeholder={
+                      apiHasSavedPassword && !apiClearPasswordRequested
+                        ? "Leave blank to use encrypted DB password, or enter new"
+                        : "Enter password"
+                    }
                     autoFocus={Boolean(apiReauthUsername)}
                     className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 outline-none"
                   />
@@ -7358,7 +7613,12 @@ export function ProjectDataListModal({
                 </button>
                 <button
                   type="submit"
-                  disabled={isReauthingApi || !apiReauthLoginUrl.trim() || !apiReauthUsername.trim() || !apiReauthPassword}
+                  disabled={
+                    isReauthingApi ||
+                    !apiReauthLoginUrl.trim() ||
+                    !apiReauthUsername.trim() ||
+                    (!apiReauthPassword && !(apiHasSavedPassword && !apiClearPasswordRequested))
+                  }
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold shadow-lg disabled:opacity-40 transition-all"
                 >
                   {isReauthingApi ? (

@@ -6,6 +6,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import multer from "multer";
 import pg from "pg";
+import crypto from "crypto";
 
 // Force bypass for self-signed certificates globally as a fallback
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
@@ -99,6 +100,199 @@ const pool =
   });
 if (!globalForPool.__fontAppServerPool) {
   globalForPool.__fontAppServerPool = pool;
+}
+
+const globalForApiCrypto = globalThis as unknown as { __fontAppApiSecretKey?: Buffer };
+
+function getApiConfigEncryptionKeys(): Buffer[] {
+  const keys: Buffer[] = [];
+  const customSecret = (process.env.API_CONFIG_ENCRYPTION_KEY || "").trim();
+  const dbSecret = (process.env.DATABASE_URL || "").trim();
+  if (customSecret) {
+    keys.push(crypto.createHash("sha256").update(`api-cfg-v1:${customSecret}`).digest());
+  }
+  if (dbSecret) {
+    keys.push(crypto.createHash("sha256").update(`api-cfg-v1:${dbSecret}`).digest());
+  }
+  if (keys.length === 0) {
+    if (!globalForApiCrypto.__fontAppApiSecretKey) {
+      globalForApiCrypto.__fontAppApiSecretKey = crypto.randomBytes(32);
+    }
+    keys.push(globalForApiCrypto.__fontAppApiSecretKey);
+  }
+  return keys;
+}
+
+function encryptApiSecret(plaintext: string): string {
+  const keys = getApiConfigEncryptionKeys();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", keys[0], iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+
+function decryptApiSecret(payload: unknown): string | null {
+  if (typeof payload !== "string" || !payload.startsWith("enc:v1:")) return null;
+  const parts = payload.split(":");
+  if (parts.length !== 5) return null;
+  const [, , ivB64, tagB64, dataB64] = parts;
+  let iv: Buffer;
+  let tag: Buffer;
+  let data: Buffer;
+  try {
+    iv = Buffer.from(ivB64, "base64");
+    tag = Buffer.from(tagB64, "base64");
+    data = Buffer.from(dataB64, "base64");
+  } catch {
+    return null;
+  }
+  for (const key of getApiConfigEncryptionKeys()) {
+    try {
+      const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+    } catch {
+      // Try next candidate key
+    }
+  }
+  return null;
+}
+
+function maskSecretPreview(raw: string): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 6) return "••••••";
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function getDecryptedHeadersMapFromDbConfig(cfg: Record<string, any> | null | undefined): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!cfg || typeof cfg !== "object") return map;
+  if (typeof cfg.encryptedHeaders === "string") {
+    const dec = decryptApiSecret(cfg.encryptedHeaders);
+    if (dec) {
+      try {
+        const parsed = JSON.parse(dec);
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k && typeof v === "string") {
+              map[k.trim().toLowerCase()] = v;
+            }
+          }
+        }
+      } catch {
+        // ignore invalid encrypted header blob
+      }
+    }
+  }
+  if (Array.isArray(cfg.headers)) {
+    for (const h of cfg.headers) {
+      const k = typeof h?.key === "string" ? h.key.trim() : "";
+      const v = typeof h?.value === "string" ? h.value : "";
+      if (k && v && !map[k.toLowerCase()]) {
+        map[k.toLowerCase()] = v;
+      }
+    }
+  }
+  return map;
+}
+
+function prepareApiConfigForDb(
+  incoming: Record<string, any> | null,
+  existing: Record<string, any> | null
+): Record<string, any> | null {
+  if (!incoming || typeof incoming !== "object") return null;
+
+  const next: Record<string, any> = { ...incoming };
+  const rawPassword = typeof next.loginPassword === "string" ? next.loginPassword : "";
+  const clearPassword = Boolean(next.clearLoginPassword);
+  delete next.loginPassword;
+  delete next.clearLoginPassword;
+  delete next.encryptedLoginPassword;
+  delete next.encryptedHeaders;
+
+  if (clearPassword) {
+    next.hasSavedPassword = false;
+  } else if (rawPassword.length > 0) {
+    next.encryptedLoginPassword = encryptApiSecret(rawPassword);
+    next.hasSavedPassword = true;
+  } else if (existing?.encryptedLoginPassword) {
+    next.encryptedLoginPassword = existing.encryptedLoginPassword;
+    next.hasSavedPassword = true;
+  } else {
+    next.hasSavedPassword = false;
+  }
+
+  const prevSecretHeaders = getDecryptedHeadersMapFromDbConfig(existing);
+  const nextSecretHeaders: Record<string, string> = {};
+  const sanitizedHeaders: Array<{ key: string; value: string; isSecret: boolean; preview: string }> = [];
+
+  if (Array.isArray(next.headers)) {
+    for (const h of next.headers) {
+      const k = typeof h?.key === "string" ? h.key.trim() : "";
+      if (!k) continue;
+      const lowerK = k.toLowerCase();
+      const rawVal = typeof h?.value === "string" ? h.value : "";
+
+      if (rawVal.trim().length > 0) {
+        nextSecretHeaders[lowerK] = rawVal;
+        sanitizedHeaders.push({
+          key: k,
+          value: "",
+          isSecret: true,
+          preview: maskSecretPreview(rawVal),
+        });
+      } else if (h?.isSecret && prevSecretHeaders[lowerK]) {
+        nextSecretHeaders[lowerK] = prevSecretHeaders[lowerK];
+        sanitizedHeaders.push({
+          key: k,
+          value: "",
+          isSecret: true,
+          preview:
+            typeof h?.preview === "string" && h.preview
+              ? h.preview
+              : maskSecretPreview(prevSecretHeaders[lowerK]),
+        });
+      }
+    }
+  }
+
+  next.headers = sanitizedHeaders;
+  if (Object.keys(nextSecretHeaders).length > 0) {
+    next.encryptedHeaders = encryptApiSecret(JSON.stringify(nextSecretHeaders));
+  }
+
+  return next;
+}
+
+function sanitizeApiConfigForClient(rawCfg: any): Record<string, any> | null {
+  if (!rawCfg || typeof rawCfg !== "object") return null;
+  const clean: Record<string, any> = { ...rawCfg };
+  const hasPwd = Boolean(clean.encryptedLoginPassword || clean.hasSavedPassword);
+  delete clean.encryptedLoginPassword;
+  delete clean.encryptedHeaders;
+  delete clean.loginPassword;
+  delete clean.clearLoginPassword;
+  clean.hasSavedPassword = hasPwd;
+
+  if (Array.isArray(clean.headers)) {
+    clean.headers = clean.headers.map((h: any) => {
+      const k = typeof h?.key === "string" ? h.key.trim() : "";
+      const v = typeof h?.value === "string" ? h.value : "";
+      if (!k) return h;
+      if (h?.isSecret || v) {
+        return {
+          key: k,
+          value: "",
+          isSecret: true,
+          preview: typeof h?.preview === "string" && h.preview ? h.preview : maskSecretPreview(v),
+        };
+      }
+      return h;
+    });
+  }
+  return clean;
 }
 
 function isSlotExhaustedError(err: any): boolean {
@@ -508,11 +702,13 @@ async function startServer() {
         host === "127.0.0.1" ||
         host === "0.0.0.0" ||
         host === "::1" ||
+        host === "[::1]" ||
         host.endsWith(".local") ||
         /^10\./.test(host) ||
         /^192\.168\./.test(host) ||
         /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-        /^169\.254\./.test(host)
+        /^169\.254\./.test(host) ||
+        /^\[?(fe80|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.)/i.test(host)
       ) {
         return {
           error: "Private/local network URLs cannot be proxied through the cloud server; call them directly from your browser.",
@@ -542,15 +738,135 @@ async function startServer() {
       return pairs;
     };
 
+    const loadStoredApiConfig = async (projId: string): Promise<Record<string, any> | null> => {
+      if (!projId || projId === "temp") return null;
+      if (HAS_POSTGRES) {
+        const cfgRes = await safeQuery(
+          `SELECT api_config as "apiConfig" FROM font_app_project_data_settings WHERE project_id = $1`,
+          [projId]
+        );
+        return cfgRes.rows[0]?.apiConfig && typeof cfgRes.rows[0].apiConfig === "object"
+          ? cfgRes.rows[0].apiConfig
+          : null;
+      }
+      ensureFallbackDataFile();
+      const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+      const existing = data.projectDataSettings?.[projId]?.apiConfig;
+      return existing && typeof existing === "object" ? existing : null;
+    };
+
+    const persistCapturedProxySecrets = async (
+      projId: string,
+      opts: { capturedCookie?: string; loginPassword?: string; loginUrl?: string; loginUsername?: string }
+    ) => {
+      if (!projId || projId === "temp") return null;
+      const existing = (await loadStoredApiConfig(projId)) || {};
+      const existingHeadersMap = getDecryptedHeadersMapFromDbConfig(existing);
+      const baseHeaders: Array<{ key: string; value: string; isSecret?: boolean; preview?: string }> =
+        Array.isArray(existing.headers)
+          ? existing.headers.map((h: any) => ({
+              key: String(h?.key || ""),
+              value: typeof h?.value === "string" ? h.value : "",
+              isSecret: Boolean(h?.isSecret),
+              preview: typeof h?.preview === "string" ? h.preview : "",
+            }))
+          : [];
+
+      if (opts.capturedCookie) {
+        const cIdx = baseHeaders.findIndex(h => h.key.trim().toLowerCase() === "cookie");
+        const nextCookieEntry = {
+          key: "Cookie",
+          value: opts.capturedCookie,
+          isSecret: true,
+          preview: maskSecretPreview(opts.capturedCookie),
+        };
+        if (cIdx >= 0) baseHeaders[cIdx] = nextCookieEntry;
+        else baseHeaders.push(nextCookieEntry);
+      } else {
+        for (const h of baseHeaders) {
+          const lk = h.key.trim().toLowerCase();
+          if (!h.value && existingHeadersMap[lk]) {
+            h.value = existingHeadersMap[lk];
+          }
+        }
+      }
+
+      const incomingPatch: Record<string, any> = {
+        ...existing,
+        headers: baseHeaders,
+        useProxy: true,
+        updatedAt: Date.now(),
+      };
+      if (opts.loginUrl) {
+        incomingPatch.loginEnabled = true;
+        incomingPatch.loginUrl = opts.loginUrl;
+      }
+      if (typeof opts.loginUsername === "string" && opts.loginUsername) {
+        incomingPatch.loginUsername = opts.loginUsername;
+      }
+      if (typeof opts.loginPassword === "string" && opts.loginPassword.length > 0) {
+        incomingPatch.loginPassword = opts.loginPassword;
+      }
+
+      const nextForDb = prepareApiConfigForDb(incomingPatch, existing);
+      const now = new Date().toISOString();
+      if (HAS_POSTGRES) {
+        await safeQuery(
+          `INSERT INTO font_app_project_data_settings (project_id, group_by_layer_id, group_config, api_config, updated_at)
+           VALUES ($1, '', '{}'::jsonb, $2::jsonb, $3)
+           ON CONFLICT (project_id) DO UPDATE
+           SET api_config = EXCLUDED.api_config,
+               updated_at = EXCLUDED.updated_at`,
+          [projId, nextForDb ? JSON.stringify(nextForDb) : null, now]
+        );
+      } else {
+        ensureFallbackDataFile();
+        const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
+        if (!data.projectDataSettings) data.projectDataSettings = {};
+        const prevRow = data.projectDataSettings[projId] || {
+          projectId: projId,
+          groupByLayerId: "",
+          groupConfig: {},
+        };
+        data.projectDataSettings[projId] = {
+          ...prevRow,
+          projectId: projId,
+          apiConfig: nextForDb,
+          updatedAt: now,
+        };
+        fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+      }
+      return sanitizeApiConfigForClient(nextForDb);
+    };
+
     try {
-      const { url, method = "GET", headers = {}, body, login, loginOnly = false } = req.body || {};
+      const { projectId, url, method = "GET", headers = {}, body, login, loginOnly = false } = req.body || {};
+      const cleanProjectId = typeof projectId === "string" ? projectId.trim() : "";
+
+      const needsStoredConfig =
+        Boolean(cleanProjectId && cleanProjectId !== "temp") &&
+        (Boolean(login?.useSavedPassword) ||
+          (login && typeof login === "object" && !login.password) ||
+          (Array.isArray(headers) && headers.some((h: any) => h?.isSecret && !h?.value)) ||
+          Boolean(req.body?.useSavedHeaders));
+
+      const storedApiConfig = needsStoredConfig ? await loadStoredApiConfig(cleanProjectId) : null;
+      const savedSecretHeadersMap = getDecryptedHeadersMapFromDbConfig(storedApiConfig);
 
       let capturedCookie = "";
+      let updatedSanitizedConfig: Record<string, any> | null = null;
       if (login && typeof login === "object" && typeof login.url === "string" && login.url.trim()) {
         const loginCheck = validateExternalUrl(login.url);
         if (!loginCheck.parsed) {
           return res.status(400).json({ error: `Login URL: ${loginCheck.error || "Invalid URL"}` });
         }
+
+        const directPwd = typeof login.password === "string" ? login.password : "";
+        const savedPwd =
+          !directPwd && (login.useSavedPassword || cleanProjectId)
+            ? decryptApiSecret(storedApiConfig?.encryptedLoginPassword) || ""
+            : "";
+        const effectivePassword = directPwd || savedPwd;
 
         const loginRes = await fetch(loginCheck.parsed.toString(), {
           method: "POST",
@@ -560,7 +876,7 @@ async function startServer() {
           },
           body: JSON.stringify({
             username: typeof login.username === "string" ? login.username : "",
-            password: typeof login.password === "string" ? login.password : "",
+            password: effectivePassword,
           }),
           signal: AbortSignal.timeout(15000),
         });
@@ -581,12 +897,23 @@ async function startServer() {
           capturedCookie = pairs.join("; ");
         }
 
+        if (cleanProjectId && cleanProjectId !== "temp" && (capturedCookie || directPwd)) {
+          updatedSanitizedConfig = await persistCapturedProxySecrets(cleanProjectId, {
+            capturedCookie: capturedCookie || undefined,
+            loginPassword: directPwd || undefined,
+            loginUrl: login.url.trim(),
+            loginUsername: typeof login.username === "string" ? login.username : undefined,
+          });
+        }
+
         if (loginOnly) {
           return res.json({
             ok: true,
             status: loginRes.status,
             statusText: loginRes.statusText,
-            capturedCookie,
+            capturedCookie: cleanProjectId && cleanProjectId !== "temp" ? undefined : capturedCookie,
+            capturedCookiePreview: capturedCookie ? maskSecretPreview(capturedCookie) : undefined,
+            apiConfig: updatedSanitizedConfig || undefined,
             body: loginBodyText,
           });
         }
@@ -600,7 +927,28 @@ async function startServer() {
       const upperMethod = String(method).toUpperCase() === "POST" ? "POST" : "GET";
       const safeHeaders: Record<string, string> = {};
       let manualCookie = "";
-      if (headers && typeof headers === "object") {
+
+      if (Array.isArray(headers)) {
+        for (const h of headers) {
+          const k = typeof h?.key === "string" ? h.key.trim() : "";
+          if (!k) continue;
+          const kl = k.toLowerCase();
+          if (kl === "host" || kl === "content-length") continue;
+          const directVal = typeof h?.value === "string" ? h.value : "";
+          const resolvedVal =
+            directVal.length > 0
+              ? directVal
+              : h?.isSecret && savedSecretHeadersMap[kl]
+              ? savedSecretHeadersMap[kl]
+              : "";
+          if (!resolvedVal) continue;
+          if (kl === "cookie") {
+            manualCookie = resolvedVal.trim();
+          } else {
+            safeHeaders[k] = resolvedVal;
+          }
+        }
+      } else if (headers && typeof headers === "object") {
         for (const [k, v] of Object.entries(headers)) {
           const kl = k.trim().toLowerCase();
           if (k.trim() && typeof v === "string" && kl !== "host" && kl !== "content-length") {
@@ -608,6 +956,15 @@ async function startServer() {
               manualCookie = v.trim();
             } else {
               safeHeaders[k.trim()] = v;
+            }
+          }
+        }
+        if (req.body?.useSavedHeaders) {
+          for (const [kl, sv] of Object.entries(savedSecretHeadersMap)) {
+            if (kl === "cookie" && !manualCookie) {
+              manualCookie = sv.trim();
+            } else if (kl !== "cookie" && !Object.keys(safeHeaders).some(sk => sk.toLowerCase() === kl)) {
+              safeHeaders[kl] = sv;
             }
           }
         }
@@ -634,7 +991,9 @@ async function startServer() {
         status: upstream.status,
         statusText: upstream.statusText,
         body: rawText,
-        capturedCookie: capturedCookie || undefined,
+        capturedCookie: cleanProjectId && cleanProjectId !== "temp" ? undefined : capturedCookie || undefined,
+        capturedCookiePreview: capturedCookie ? maskSecretPreview(capturedCookie) : undefined,
+        apiConfig: updatedSanitizedConfig || undefined,
       });
     } catch (err) {
       return res.status(502).json({
@@ -2760,11 +3119,18 @@ cachedLocalFontFiles = null;
            WHERE project_id = $1`,
           [projectId]
         );
-        return res.json({ success: true, settings: result.rows[0] || null });
+        const row = result.rows[0] || null;
+        if (row) {
+          row.apiConfig = sanitizeApiConfigForClient(row.apiConfig);
+        }
+        return res.json({ success: true, settings: row });
       } else {
         ensureFallbackDataFile();
         const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
-        const settings = (data.projectDataSettings && data.projectDataSettings[projectId]) || null;
+        const rawSettings = (data.projectDataSettings && data.projectDataSettings[projectId]) || null;
+        const settings = rawSettings
+          ? { ...rawSettings, apiConfig: sanitizeApiConfigForClient(rawSettings.apiConfig) }
+          : null;
         return res.json({ success: true, settings });
       }
     } catch (err) {
@@ -2795,7 +3161,11 @@ cachedLocalFontFiles = null;
                      updated_at as "updatedAt"`,
           [projectId, String(groupByLayerId || ""), JSON.stringify(groupConfig || {}), now]
         );
-        return res.json({ success: true, settings: result.rows[0] });
+        const row = result.rows[0];
+        if (row) {
+          row.apiConfig = sanitizeApiConfigForClient(row.apiConfig);
+        }
+        return res.json({ success: true, settings: row });
       } else {
         ensureFallbackDataFile();
         const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
@@ -2810,7 +3180,10 @@ cachedLocalFontFiles = null;
         };
         data.projectDataSettings[projectId] = saved;
         fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-        return res.json({ success: true, settings: saved });
+        return res.json({
+          success: true,
+          settings: { ...saved, apiConfig: sanitizeApiConfigForClient(saved.apiConfig) },
+        });
       }
     } catch (err) {
       console.error("Error saving project data list settings:", err);
@@ -2826,11 +3199,17 @@ cachedLocalFontFiles = null;
       };
       const now = new Date().toISOString();
 
-      if (apiConfig && typeof apiConfig === "object") {
-        delete (apiConfig as Record<string, any>).loginPassword;
-      }
-
       if (HAS_POSTGRES) {
+        const prevRes = await safeQuery(
+          `SELECT api_config as "apiConfig" FROM font_app_project_data_settings WHERE project_id = $1`,
+          [projectId]
+        );
+        const existingApiCfg =
+          prevRes.rows[0]?.apiConfig && typeof prevRes.rows[0].apiConfig === "object"
+            ? prevRes.rows[0].apiConfig
+            : null;
+        const encryptedForDb = prepareApiConfigForDb(apiConfig, existingApiCfg);
+
         const result = await safeQuery(
           `INSERT INTO font_app_project_data_settings (project_id, group_by_layer_id, group_config, api_config, updated_at)
            VALUES ($1, '', '{}'::jsonb, $2::jsonb, $3)
@@ -2838,9 +3217,12 @@ cachedLocalFontFiles = null;
            SET api_config = EXCLUDED.api_config,
                updated_at = EXCLUDED.updated_at
            RETURNING project_id as "projectId", api_config as "apiConfig", updated_at as "updatedAt"`,
-          [projectId, apiConfig ? JSON.stringify(apiConfig) : null, now]
+          [projectId, encryptedForDb ? JSON.stringify(encryptedForDb) : null, now]
         );
-        return res.json({ success: true, apiConfig: result.rows[0]?.apiConfig || null });
+        return res.json({
+          success: true,
+          apiConfig: sanitizeApiConfigForClient(result.rows[0]?.apiConfig || null),
+        });
       } else {
         ensureFallbackDataFile();
         const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf-8"));
@@ -2850,15 +3232,18 @@ cachedLocalFontFiles = null;
           groupByLayerId: "",
           groupConfig: {},
         };
+        const existingApiCfg =
+          existing.apiConfig && typeof existing.apiConfig === "object" ? existing.apiConfig : null;
+        const encryptedForDb = prepareApiConfigForDb(apiConfig, existingApiCfg);
         const saved = {
           ...existing,
           projectId,
-          apiConfig: apiConfig || null,
+          apiConfig: encryptedForDb,
           updatedAt: now,
         };
         data.projectDataSettings[projectId] = saved;
         fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-        return res.json({ success: true, apiConfig: saved.apiConfig });
+        return res.json({ success: true, apiConfig: sanitizeApiConfigForClient(saved.apiConfig) });
       }
     } catch (err) {
       console.error("Error saving project API config:", err);
