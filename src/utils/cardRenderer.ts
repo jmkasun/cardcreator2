@@ -62,6 +62,7 @@ export interface TextLayer {
   wrapLineHeight?: number;
   wrapLine2OffsetX?: number;
   wrapLine2MaxWidthPercent?: number;
+  centerAlignPos?: number; // 0..100 inside maxWidth box when textAlign === 'center' (default 50)
 }
 
 export interface Font {
@@ -359,6 +360,43 @@ export interface LayerTextLayoutResult {
 }
 
 /**
+ * Computes the horizontal anchor X (in pixels) for a layer's drawn text when
+ * center alignment is combined with a custom center slider (`centerAlignPos`, 0..100).
+ *
+ * When `align === 'center'` and `maxWidthPercent > 0`:
+ * - The Auto-Fit box stays centered on `anchorX`.
+ * - `centerAlignPos` (default 50) positions the center anchor inside that box (0 = left edge, 100 = right edge).
+ * - If `textWidth` is provided and fits within the box, the drawn center is clamped inside
+ *   `[boxLeft + textWidth / 2, boxRight - textWidth / 2]` so text never overflows the box edge.
+ */
+export function resolveCustomCenterAnchorX(
+  anchorX: number,
+  canvasWidth: number,
+  layer: Pick<TextLayer, 'textAlign' | 'maxWidthPercent' | 'centerAlignPos'>,
+  overrideAlign?: 'left' | 'center' | 'right',
+  textWidth?: number
+): number {
+  const align = overrideAlign || layer.textAlign || 'center';
+  if (align !== 'center') return anchorX;
+  const maxPct = Number(layer.maxWidthPercent || 0);
+  if (maxPct <= 0) return anchorX;
+
+  const rawPos = layer.centerAlignPos !== undefined ? Number(layer.centerAlignPos) : 50;
+  const clampedPos = Math.max(0, Math.min(100, isNaN(rawPos) ? 50 : rawPos));
+  if (clampedPos === 50) return anchorX;
+
+  const boxW = Math.max(20, (maxPct / 100) * canvasWidth);
+  const boxLeft = anchorX - boxW / 2;
+  const boxRight = boxLeft + boxW;
+  let targetX = boxLeft + (clampedPos / 100) * boxW;
+
+  if (textWidth !== undefined && textWidth > 0 && textWidth <= boxW) {
+    targetX = Math.max(boxLeft + textWidth / 2, Math.min(boxRight - textWidth / 2, targetX));
+  }
+  return targetX;
+}
+
+/**
  * Computes auto-shrunk font size or wrapped lines when `layer.maxWidthPercent` is set (> 0).
  */
 export function computeLayerTextLayout(
@@ -535,7 +573,9 @@ function drawSingleLayer(
     if (fallbackToName && !isPreviewMode && !isExporting && (layer.name || "").trim() !== "") {
       ctx.globalAlpha = 0.3;
       ctx.fillStyle = layer.color;
-      ctx.fillText(layer.name, x, y);
+      const placeholderW = ctx.measureText(layer.name).width;
+      const placeholderX = resolveCustomCenterAnchorX(x, width, layer, overrideAlign, placeholderW);
+      ctx.fillText(layer.name, placeholderX, y);
     }
     ctx.restore();
     return;
@@ -574,9 +614,10 @@ function drawSingleLayer(
     const totalW = measuredParts.reduce((sum, p) => sum + p.width, 0);
     sinhalaTotalW = totalW;
 
-    let startX = x;
-    if (ctx.textAlign === 'center') startX = x - totalW / 2;
-    else if (ctx.textAlign === 'right') startX = x - totalW;
+    const dateAnchorX = resolveCustomCenterAnchorX(x, width, layer, overrideAlign, totalW);
+    let startX = dateAnchorX;
+    if (ctx.textAlign === 'center') startX = dateAnchorX - totalW / 2;
+    else if (ctx.textAlign === 'right') startX = dateAnchorX - totalW;
 
     const originalAlign = ctx.textAlign;
     ctx.textAlign = 'left';
@@ -610,7 +651,20 @@ function drawSingleLayer(
 
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const lineText = lines[lineIdx];
-      const lineX = lineIdx === 0 ? x : x + line2OffsetPx;
+      const baseLineX = lineIdx === 0 ? x : x + line2OffsetPx;
+      const lineMaxPct = lineIdx === 0
+        ? Number(layer.maxWidthPercent || 0)
+        : (Number(layer.wrapLine2MaxWidthPercent || 0) > 0
+            ? Number(layer.wrapLine2MaxWidthPercent)
+            : Number(layer.maxWidthPercent || 0));
+      const measuredLineW = ctx.measureText(lineText).width;
+      const lineX = resolveCustomCenterAnchorX(
+        baseLineX,
+        width,
+        { ...layer, maxWidthPercent: lineMaxPct },
+        overrideAlign,
+        measuredLineW
+      );
       const lineY = y + lineIdx * lineGapPx;
 
       if (layer.strokeWidth > 0) {
@@ -696,9 +750,10 @@ function drawSingleLayer(
   if (isSinhalaDate && layer.isUnderline && displayText.trim() !== "") {
     const mWidth = sinhalaTotalW;
     const heightVal = effectiveFontSize;
-    let underlineX = x;
-    if (ctx.textAlign === 'center') underlineX = x - mWidth / 2;
-    if (ctx.textAlign === 'right') underlineX = x - mWidth;
+    const dateAnchorX = resolveCustomCenterAnchorX(x, width, layer, overrideAlign, mWidth);
+    let underlineX = dateAnchorX;
+    if (ctx.textAlign === 'center') underlineX = dateAnchorX - mWidth / 2;
+    if (ctx.textAlign === 'right') underlineX = dateAnchorX - mWidth;
 
     ctx.beginPath();
     ctx.strokeStyle = layer.color;

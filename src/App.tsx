@@ -1,12 +1,13 @@
 import React, { useState, useRef, useEffect } from "react";
 import { useDropzone } from "react-dropzone";
-import { Upload, Type, Download, LogOut, Plus, Minus, Trash2, Settings, Image as ImageIcon, Type as FontIcon, Save, AlignLeft, AlignCenter, AlignRight, Bold, Italic, Underline, Calendar, UserCircle, Shield, Key, Users, ChevronDown, ChevronUp, RefreshCw, UserPlus, UserMinus, Edit2, Share2, MessageCircle, Menu, X, Check, Lock, Unlock, FileUp, FileDown, Copy, Undo2, List, Eye, EyeOff, Tag, Move, Hash, ListOrdered, Coins, Loader2, Sparkles, BarChart3, MoreVertical, Database, Search, ArrowRightLeft, Magnet, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal, AlignHorizontalSpaceBetween, AlignVerticalSpaceBetween, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Crosshair } from "lucide-react";
+import { Upload, Type, Download, LogOut, Plus, Minus, Trash2, Settings, Image as ImageIcon, Type as FontIcon, Save, AlignLeft, AlignCenter, AlignRight, Bold, Italic, Underline, Calendar, UserCircle, Shield, Key, Users, ChevronDown, ChevronUp, RefreshCw, UserPlus, UserMinus, Edit2, Share2, MessageCircle, Menu, X, Check, Lock, Unlock, FileUp, FileDown, Copy, Undo2, List, Eye, EyeOff, Tag, Move, Hash, ListOrdered, Coins, Loader2, Sparkles, BarChart3, MoreVertical, Database, Search, ArrowRightLeft, Magnet, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal, AlignHorizontalSpaceBetween, AlignVerticalSpaceBetween, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Crosshair, BookOpen } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { motion, AnimatePresence } from "motion/react";
 import { convertNumberToSinhala, numberToSinhalaWords, formatNumberForCanvas, isUnicodeFont } from "./utils/sinhalaConverter";
 import { isPriceLayer } from "./utils/priceUtils";
-import { resolveDateDisplay, getSinhalaDateParts, computeLayerTextLayout } from "./utils/cardRenderer";
+import { resolveDateDisplay, getSinhalaDateParts, computeLayerTextLayout, resolveCustomCenterAnchorX } from "./utils/cardRenderer";
 import { ProjectDataListModal } from "./components/ProjectDataListModal";
+import { SinhalaUserGuideModal } from "./components/SinhalaUserGuideModal";
 
 interface User {
   username: string;
@@ -226,6 +227,7 @@ interface TextLayer {
   wrapLineHeight?: number;
   wrapLine2OffsetX?: number;
   wrapLine2MaxWidthPercent?: number;
+  centerAlignPos?: number; // 0..100 inside maxWidth box when textAlign === 'center' (default 50)
 }
 
 export interface SuffixLineConfig {
@@ -293,6 +295,7 @@ export default function App() {
   const [openLayerKebabId, setOpenLayerKebabId] = useState<string | null>(null);
   const [layerKebabPos, setLayerKebabPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
   const [showDataListModal, setShowDataListModal] = useState(false);
+  const [showUserGuideModal, setShowUserGuideModal] = useState(false);
   const [metricsDateRange, setMetricsDateRange] = useState<'alltime' | 'today' | 'yesterday' | 'week' | 'month' | 'custom'>('alltime');
   const [metricsCustomStartDate, setMetricsCustomStartDate] = useState<string>(() => {
     const d = new Date();
@@ -3218,6 +3221,53 @@ export default function App() {
           ctx.strokeStyle = '#38bdf8';
           ctx.strokeRect(box2X, box2Y, box2W, box2H);
         }
+
+        // Draw custom center anchor marker when center alignment is active
+        if (align === 'center') {
+          const rawPos = layer.centerAlignPos !== undefined ? Number(layer.centerAlignPos) : 50;
+          const clampedPos = Math.max(0, Math.min(100, isNaN(rawPos) ? 50 : rawPos));
+          const isCustomCenter = Math.abs(clampedPos - 50) > 0.01;
+          const markerColor = isCustomCenter ? '#f59e0b' : '#06b6d4';
+          const markerX = boxX + (clampedPos / 100) * boxW;
+          const markerTop = boxY;
+          const markerBottom = hasDistinctLine2Guide ? boxY + singleH : boxY + (singleH + Math.max(0, lineCount - 1) * lineGapPx);
+          const tick = Math.max(4, 6 * (canvas.width / 1000));
+
+          ctx.globalAlpha = isCustomCenter ? 0.95 : 0.65;
+          ctx.strokeStyle = markerColor;
+          ctx.lineWidth = Math.max(1.5, 2 * (canvas.width / 1000));
+          ctx.setLineDash([Math.max(3, 4 * (canvas.width / 1000)), Math.max(2, 3 * (canvas.width / 1000))]);
+          ctx.beginPath();
+          ctx.moveTo(markerX, markerTop - tick);
+          ctx.lineTo(markerX, markerBottom + tick);
+          ctx.stroke();
+
+          ctx.setLineDash([]);
+          ctx.fillStyle = markerColor;
+          ctx.beginPath();
+          ctx.moveTo(markerX, markerTop - tick - tick * 0.8);
+          ctx.lineTo(markerX + tick * 0.75, markerTop - tick * 0.35);
+          ctx.lineTo(markerX, markerTop + tick * 0.15);
+          ctx.lineTo(markerX - tick * 0.75, markerTop - tick * 0.35);
+          ctx.closePath();
+          ctx.fill();
+
+          if (hasDistinctLine2Guide) {
+            const box2W = Math.max(20, (line2MaxPct / 100) * canvas.width);
+            const box2X = getAlignedBoxX(x + line2OffsetPx, box2W);
+            const marker2X = box2X + (clampedPos / 100) * box2W;
+            const box2Y = boxY + lineGapPx;
+            const box2H = lineCount > 1
+              ? singleH + Math.max(0, lineCount - 2) * lineGapPx
+              : singleH;
+            ctx.globalAlpha = lineCount > 1 ? 0.8 : 0.4;
+            ctx.setLineDash([Math.max(3, 4 * (canvas.width / 1000)), Math.max(2, 3 * (canvas.width / 1000))]);
+            ctx.beginPath();
+            ctx.moveTo(marker2X, box2Y);
+            ctx.lineTo(marker2X, box2Y + box2H);
+            ctx.stroke();
+          }
+        }
         ctx.restore();
       };
 
@@ -3225,7 +3275,9 @@ export default function App() {
         if (!hideEmptyWatermarks && (layer.name || "").trim() !== "") {
           ctx.globalAlpha = 0.3;
           ctx.fillStyle = layer.color;
-          ctx.fillText(layer.name, x, y);
+          const placeholderW = ctx.measureText(layer.name).width;
+          const placeholderX = resolveCustomCenterAnchorX(x, canvas.width, layer, undefined, placeholderW);
+          ctx.fillText(layer.name, placeholderX, y);
         }
         drawMaxWidthGuide(1, layer.fontSize * (layer.wrapLineHeight || 1.35), layer.fontSize);
         ctx.restore();
@@ -3257,9 +3309,10 @@ export default function App() {
           const totalW = measuredParts.reduce((sum, p) => sum + p.width, 0);
           sinhalaTotalW = totalW;
 
-          let startX = x;
-          if (ctx.textAlign === 'center') startX = x - totalW / 2;
-          else if (ctx.textAlign === 'right') startX = x - totalW;
+          const dateAnchorX = resolveCustomCenterAnchorX(x, canvas.width, layer, undefined, totalW);
+          let startX = dateAnchorX;
+          if (ctx.textAlign === 'center') startX = dateAnchorX - totalW / 2;
+          else if (ctx.textAlign === 'right') startX = dateAnchorX - totalW;
 
           const originalAlign = ctx.textAlign;
           ctx.textAlign = 'left';
@@ -3290,9 +3343,10 @@ export default function App() {
           if (layer.isUnderline && displayText.trim() !== "") {
             const width = sinhalaTotalW;
             const height = layer.fontSize;
-            let underlineX = x;
-            if (ctx.textAlign === 'center') underlineX = x - width / 2;
-            if (ctx.textAlign === 'right') underlineX = x - width;
+            const dateAnchorX = resolveCustomCenterAnchorX(x, canvas.width, layer, undefined, width);
+            let underlineX = dateAnchorX;
+            if (ctx.textAlign === 'center') underlineX = dateAnchorX - width / 2;
+            if (ctx.textAlign === 'right') underlineX = dateAnchorX - width;
 
             ctx.beginPath();
             ctx.strokeStyle = layer.color;
@@ -3318,7 +3372,20 @@ export default function App() {
 
           for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             const lineText = lines[lineIdx];
-            const lineX = lineIdx === 0 ? x : x + line2OffsetPx;
+            const baseLineX = lineIdx === 0 ? x : x + line2OffsetPx;
+            const lineMaxPct = lineIdx === 0
+              ? Number(layer.maxWidthPercent || 0)
+              : (Number(layer.wrapLine2MaxWidthPercent || 0) > 0
+                  ? Number(layer.wrapLine2MaxWidthPercent)
+                  : Number(layer.maxWidthPercent || 0));
+            const measuredLineW = ctx.measureText(lineText).width;
+            const lineX = resolveCustomCenterAnchorX(
+              baseLineX,
+              canvas.width,
+              { ...layer, maxWidthPercent: lineMaxPct },
+              undefined,
+              measuredLineW
+            );
             const lineY = y + lineIdx * lineGapPx;
 
             if (layer.strokeWidth > 0) {
@@ -3697,8 +3764,9 @@ export default function App() {
     const xPx = (layer.x / 100) * canvasWidth;
     const yPx = (layer.y / 100) * canvasHeight;
     const align = layer.textAlign || 'center';
+    const effectiveAnchorX = resolveCustomCenterAnchorX(xPx, canvasWidth, layer, align, width);
 
-    let startX = xPx - width / 2;
+    let startX = effectiveAnchorX - width / 2;
     if (align === 'left') startX = xPx;
     if (align === 'right') startX = xPx - width;
 
@@ -4835,6 +4903,16 @@ export default function App() {
                           </button>
                         </>
                       )}
+                      <button 
+                        onClick={() => {
+                          setShowUserMenu(false);
+                          setShowUserGuideModal(true);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white rounded-lg transition-colors"
+                      >
+                        <BookOpen size={16} className="text-emerald-400" />
+                        User Guide (සිංහල)
+                      </button>
                     </div>
                     
                     <div className="p-1 border-t border-slate-800">
@@ -9546,6 +9624,69 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+
+                    {selectedLayer.textAlign === 'center' && (() => {
+                      const hasAutoFitBox = (selectedLayer.maxWidthPercent || 0) > 0;
+                      const currentCenterVal = hasAutoFitBox
+                        ? (selectedLayer.centerAlignPos !== undefined ? selectedLayer.centerAlignPos : 50)
+                        : selectedLayer.x;
+                      const isCustom = Math.abs(currentCenterVal - 50) > 0.01;
+                      return (
+                        <div className="mt-2.5 bg-slate-800/60 border border-slate-700/70 rounded-lg p-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[11px] text-slate-300 font-medium">
+                              {hasAutoFitBox ? "Center Place (in Box)" : "Center Place (X %)"}
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "text-[10px] font-mono",
+                                  isCustom ? "text-amber-300" : "text-cyan-300"
+                                )}
+                              >
+                                {Math.round(currentCenterVal * 10) / 10}%
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateLayer(
+                                    selectedLayer.id,
+                                    hasAutoFitBox ? { centerAlignPos: 50 } : { x: 50 }
+                                  )
+                                }
+                                className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 transition-colors"
+                                title="Reset center place to 50%"
+                              >
+                                Mid
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="100"
+                            step={hasAutoFitBox ? "0.5" : "0.25"}
+                            value={Math.max(0, Math.min(100, currentCenterVal))}
+                            onChange={(e) => {
+                              const nextVal = parseFloat(e.target.value);
+                              updateLayer(
+                                selectedLayer.id,
+                                hasAutoFitBox ? { centerAlignPos: nextVal } : { x: nextVal }
+                              );
+                            }}
+                            className={cn(
+                              "w-full",
+                              isCustom ? "accent-amber-500" : "accent-cyan-500"
+                            )}
+                          />
+                          <div className="flex items-center justify-between text-[9px] text-slate-500">
+                            <span>{hasAutoFitBox ? "Box Left" : "Left (0%)"}</span>
+                            <span>Center (50%)</span>
+                            <span>{hasAutoFitBox ? "Box Right" : "Right (100%)"}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Position & Quick Align (X / Y) */}
@@ -10374,6 +10515,12 @@ export default function App() {
           }}
         />
       )}
+
+      {/* Sinhala User Guide Modal */}
+      <SinhalaUserGuideModal
+        isOpen={showUserGuideModal}
+        onClose={() => setShowUserGuideModal(false)}
+      />
     </div>
   );
 }
