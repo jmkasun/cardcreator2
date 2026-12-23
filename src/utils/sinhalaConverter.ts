@@ -216,9 +216,9 @@ function convertGroup(val: number, isStandalone = true): string {
  * Example: 1000 -> 'දහස'
  * Example: 25 -> 'විසි පහ'
  */
-export function numberToSinhalaWords(numInput: string | number): string {
+export function numberToSinhalaWords(numInput: string | number, wordSuffix = ''): string {
   if (numInput === undefined || numInput === null) return '';
-  let numStr = String(numInput).replace(/,/g, '').replace(/(\/-|\$-)\s*$/, '').trim();
+  let numStr = String(numInput).replace(/,/g, '').replace(/(\/[-=]|\$[-=])\s*$/, '').trim();
   if (!numStr) return '';
 
   let isNegative = false;
@@ -254,6 +254,7 @@ export function numberToSinhalaWords(numInput: string | number): string {
   }
 
   if (isNegative) res = `ඍණ ${res}`;
+  if (res && wordSuffix) res = `${res}${wordSuffix}`;
   return res;
 }
 
@@ -264,12 +265,14 @@ export function numberToSinhalaWords(numInput: string | number): string {
  * Example:
  * convertNumberToSinhala(1000, 'fm') -> 'oyi'
  * convertNumberToSinhala(1000, 'unicode') -> 'දහස'
+ * convertNumberToSinhala(5000, 'unicode', 'ක') -> 'පන්දහසක'
  */
 export function convertNumberToSinhala(
   numInput: string | number,
-  mode: 'fm' | 'unicode' = 'fm'
+  mode: 'fm' | 'unicode' = 'fm',
+  wordSuffix = ''
 ): string {
-  const unicodeWords = numberToSinhalaWords(numInput);
+  const unicodeWords = numberToSinhalaWords(numInput, wordSuffix);
   if (!unicodeWords) return '';
 
   if (mode === 'unicode') {

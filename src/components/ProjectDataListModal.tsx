@@ -1587,7 +1587,8 @@ export function ProjectDataListModal({
           const parent = activeLayers.find(l => l.id === layer.linkedNumberId);
           if (parent && rowValues[parent.id]) {
             const mode = parent.numberFontMode || layer.numberFontMode || "fm";
-            rowValues[layer.id] = convertNumberToSinhala(rowValues[parent.id], mode) || "";
+            const labelSuffix = parent.numberLabelSuffix ?? layer.numberLabelSuffix ?? "";
+            rowValues[layer.id] = convertNumberToSinhala(rowValues[parent.id], mode, labelSuffix) || "";
           }
         }
       });
@@ -3067,7 +3068,8 @@ export function ProjectDataListModal({
         .filter(l => l.isNumberLabel && l.linkedNumberId === layerId)
         .forEach(lbl => {
           const mode = lbl.numberFontMode || layer.numberFontMode || "fm";
-          next[lbl.id] = convertNumberToSinhala(newVal, mode) || "";
+          const labelSuffix = layer.numberLabelSuffix ?? lbl.numberLabelSuffix ?? "";
+          next[lbl.id] = convertNumberToSinhala(newVal, mode, labelSuffix) || "";
         });
     }
     return next;

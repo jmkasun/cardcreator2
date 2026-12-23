@@ -196,6 +196,7 @@ interface TextLayer {
   isNumberLabel?: boolean;
   linkedNumberId?: string;
   numberFontMode?: 'fm' | 'unicode';
+  numberLabelSuffix?: string;
   numberSuffix?: '$-' | '/-' | '$=' | '/=' | 'auto';
   sinhalaMonthFontSize?: number;
   useSinhalaMonth?: boolean;
@@ -2396,7 +2397,8 @@ export default function App() {
     const willEnable = !numberLayer.hasNumberLabel;
     if (willEnable) {
       const mode = numberLayer.numberFontMode || 'fm';
-      const convertedText = convertNumberToSinhala(numberLayer.text, mode);
+      const labelSuffix = numberLayer.numberLabelSuffix || '';
+      const convertedText = convertNumberToSinhala(numberLayer.text, mode, labelSuffix);
       const existingLabel = layers.find(l => l.linkedNumberId === numberLayerId);
       const labelFont = mode === 'unicode' ? 'sans-serif' : (fonts[0]?.name || 'sans-serif');
 
@@ -2426,6 +2428,7 @@ export default function App() {
           isNumberLabel: true,
           linkedNumberId: numberLayerId,
           numberFontMode: mode,
+          numberLabelSuffix: labelSuffix,
           isBold: numberLayer.isBold,
           isItalic: numberLayer.isItalic,
           isUnderline: numberLayer.isUnderline,
@@ -2451,7 +2454,8 @@ export default function App() {
     if (!numberLayer) return;
 
     const mode = numberLayer.numberFontMode || 'fm';
-    const convertedLabelText = convertNumberToSinhala(newNumberText, mode);
+    const labelSuffix = numberLayer.numberLabelSuffix || '';
+    const convertedLabelText = convertNumberToSinhala(newNumberText, mode, labelSuffix);
 
     setLayers(layers.map(l => {
       if (l.id === numberLayerId) return { ...l, text: newNumberText };
@@ -2464,7 +2468,8 @@ export default function App() {
     const numberLayer = layers.find(l => l.id === numberLayerId);
     if (!numberLayer) return;
 
-    const convertedLabelText = convertNumberToSinhala(numberLayer.text, newMode);
+    const labelSuffix = numberLayer.numberLabelSuffix || '';
+    const convertedLabelText = convertNumberToSinhala(numberLayer.text, newMode, labelSuffix);
 
     setLayers(layers.map(l => {
       if (l.id === numberLayerId) {
@@ -2487,6 +2492,24 @@ export default function App() {
     }));
   };
 
+  const handleNumberLabelSuffixChange = (numberLayerId: string, newSuffix: string) => {
+    const numberLayer = layers.find(l => l.id === numberLayerId);
+    if (!numberLayer) return;
+
+    const mode = numberLayer.numberFontMode || 'fm';
+    const convertedLabelText = convertNumberToSinhala(numberLayer.text, mode, newSuffix);
+
+    setLayers(layers.map(l => {
+      if (l.id === numberLayerId) {
+        return { ...l, numberLabelSuffix: newSuffix };
+      }
+      if (l.linkedNumberId === numberLayerId) {
+        return { ...l, text: convertedLabelText, numberLabelSuffix: newSuffix };
+      }
+      return l;
+    }));
+  };
+
   const updateLayer = (id: string, updates: Partial<TextLayer>) => {
     setLayers(layers.map((l) => {
       if (l.id === id) {
@@ -2504,7 +2527,8 @@ export default function App() {
         const parentNumber = layers.find(p => p.id === id);
         if (parentNumber) {
           const mode = parentNumber.numberFontMode || 'fm';
-          return { ...l, text: convertNumberToSinhala(updates.text, mode) };
+          const labelSuffix = parentNumber.numberLabelSuffix ?? l.numberLabelSuffix ?? '';
+          return { ...l, text: convertNumberToSinhala(updates.text, mode, labelSuffix) };
         }
       }
       return l;
@@ -3119,7 +3143,8 @@ export default function App() {
         const parentNumber = layers.find(l => l.id === layer.linkedNumberId);
         if (parentNumber) {
           const mode = parentNumber.numberFontMode || layer.numberFontMode || 'fm';
-          displayText = convertNumberToSinhala(parentNumber.text, mode) || layer.text || "";
+          const labelSuffix = parentNumber.numberLabelSuffix ?? layer.numberLabelSuffix ?? '';
+          displayText = convertNumberToSinhala(parentNumber.text, mode, labelSuffix) || layer.text || "";
         }
       }
       let isSinhalaDate = false;
@@ -3628,7 +3653,8 @@ export default function App() {
       const parentNumber = layers.find(l => l.id === layer.linkedNumberId);
       if (parentNumber) {
         const mode = parentNumber.numberFontMode || layer.numberFontMode || 'fm';
-        displayText = convertNumberToSinhala(parentNumber.text, mode) || layer.text || "";
+        const labelSuffix = parentNumber.numberLabelSuffix ?? layer.numberLabelSuffix ?? '';
+        displayText = convertNumberToSinhala(parentNumber.text, mode, labelSuffix) || layer.text || "";
       }
     }
 
@@ -7387,7 +7413,8 @@ export default function App() {
                               {layer.isNumberLabel ? (() => {
                                 const parentNum = layers.find(l => l.id === layer.linkedNumberId);
                                 const mode = layer.numberFontMode || parentNum?.numberFontMode || 'fm';
-                                const displayVal = convertNumberToSinhala(parentNum?.text || "0", mode) || layer.text;
+                                const labelSuffix = parentNum?.numberLabelSuffix ?? layer.numberLabelSuffix ?? '';
+                                const displayVal = convertNumberToSinhala(parentNum?.text || "0", mode, labelSuffix) || layer.text;
                                 return (
                                   <div className="space-y-1 w-full">
                                     <div className="flex gap-1.5 items-center w-full">
@@ -7413,7 +7440,7 @@ export default function App() {
                                       <span>Syncs with {parentNum?.name || "Price"} ({parentNum?.text || "—"})</span>
                                       {mode === 'fm' && (
                                         <span className="text-emerald-400/80 font-sans truncate max-w-[140px]" title="Unicode preview">
-                                          {numberToSinhalaWords(parentNum?.text || "0")}
+                                          {numberToSinhalaWords(parentNum?.text || "0", labelSuffix)}
                                         </span>
                                       )}
                                     </div>
@@ -7421,8 +7448,9 @@ export default function App() {
                                 );
                               })() : (layer.type === 'number' || isPriceLayer(layer)) ? (() => {
                                 const mode = layer.numberFontMode || 'fm';
-                                const convertedPreview = convertNumberToSinhala(layer.text, mode);
-                                const unicodePreview = numberToSinhalaWords(layer.text);
+                                const labelSuffix = layer.numberLabelSuffix || '';
+                                const convertedPreview = convertNumberToSinhala(layer.text, mode, labelSuffix);
+                                const unicodePreview = numberToSinhalaWords(layer.text, labelSuffix);
                                 const linkedLabel = layers.find(l => l.linkedNumberId === layer.id);
 
                                 return (
@@ -7835,7 +7863,8 @@ export default function App() {
                     })() : selectedLayer.isNumberLabel ? (() => {
                       const parentNum = layers.find(l => l.id === selectedLayer.linkedNumberId);
                       const mode = selectedLayer.numberFontMode || parentNum?.numberFontMode || 'fm';
-                      const unicodeWords = numberToSinhalaWords(parentNum?.text || "0");
+                      const labelSuffix = parentNum?.numberLabelSuffix ?? selectedLayer.numberLabelSuffix ?? '';
+                      const unicodeWords = numberToSinhalaWords(parentNum?.text || "0", labelSuffix);
                       return (
                         <div className="space-y-2.5 bg-slate-900/50 p-3 rounded-xl border border-emerald-800/40">
                           <div className="flex items-center justify-between">
@@ -7900,6 +7929,36 @@ export default function App() {
                             </div>
                           )}
 
+                          {parentNum && (
+                            <div className="flex items-center justify-between gap-2 bg-slate-800/60 px-2.5 py-2 rounded-lg border border-slate-700/70">
+                              <span className="text-[11px] font-semibold text-slate-300">Word Ending</span>
+                              <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded border border-slate-700 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => handleNumberLabelSuffixChange(parentNum.id, '')}
+                                  className={cn(
+                                    "px-2.5 py-0.5 rounded font-medium transition-colors",
+                                    !labelSuffix ? "bg-emerald-600 text-white font-bold" : "text-slate-400 hover:text-white"
+                                  )}
+                                  title="Standard ending (e.g. 5000 → පන්දහස)"
+                                >
+                                  පන්දහස
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleNumberLabelSuffixChange(parentNum.id, 'ක')}
+                                  className={cn(
+                                    "px-2.5 py-0.5 rounded font-medium transition-colors",
+                                    labelSuffix === 'ක' ? "bg-emerald-600 text-white font-bold" : "text-slate-400 hover:text-white"
+                                  )}
+                                  title="Adds 'ක' at the end (e.g. 5000 → පන්දහසක)"
+                                >
+                                  පන්දහසක
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
                           {mode === 'fm' && unicodeWords && (
                             <div className="text-[11px] bg-emerald-950/40 text-emerald-300/90 p-2 rounded border border-emerald-800/30 flex items-center justify-between">
                               <span className="text-slate-400">Unicode Sinhala:</span>
@@ -7910,8 +7969,9 @@ export default function App() {
                       );
                     })() : selectedLayer.type === 'number' ? (() => {
                       const mode = selectedLayer.numberFontMode || 'fm';
-                      const convertedText = convertNumberToSinhala(selectedLayer.text, mode);
-                      const unicodeWords = numberToSinhalaWords(selectedLayer.text);
+                      const labelSuffix = selectedLayer.numberLabelSuffix || '';
+                      const convertedText = convertNumberToSinhala(selectedLayer.text, mode, labelSuffix);
+                      const unicodeWords = numberToSinhalaWords(selectedLayer.text, labelSuffix);
                       const linkedLabel = layers.find(l => l.linkedNumberId === selectedLayer.id);
 
                       return (
@@ -8394,7 +8454,9 @@ export default function App() {
                   {selectedLayer.type === 'number' && !projects.find(p => p.id === currentProjectId)?.isLocked && (() => {
                     const linkedLabel = layers.find(l => l.linkedNumberId === selectedLayer.id);
                     const mode = selectedLayer.numberFontMode || 'fm';
-                    const convertedVal = convertNumberToSinhala(selectedLayer.text, mode);
+                    const labelSuffix = selectedLayer.numberLabelSuffix || '';
+                    const convertedVal = convertNumberToSinhala(selectedLayer.text, mode, labelSuffix);
+                    const unicodeLabelVal = numberToSinhalaWords(selectedLayer.text, labelSuffix);
 
                     return (
                       <div className="space-y-3 bg-slate-900/30 p-3 rounded-xl border border-slate-800/50">
@@ -8471,15 +8533,53 @@ export default function App() {
                               </select>
                             </div>
 
+                            {/* Word Ending Option */}
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              <label className="text-[10px] uppercase font-bold text-emerald-400">
+                                Word Ending
+                              </label>
+                              <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded border border-emerald-800/60 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => handleNumberLabelSuffixChange(selectedLayer.id, '')}
+                                  className={cn(
+                                    "px-2.5 py-0.5 rounded font-medium transition-colors",
+                                    !labelSuffix ? "bg-emerald-600 text-white font-bold" : "text-slate-400 hover:text-white"
+                                  )}
+                                  title="Standard ending (e.g. 5000 → පන්දහස)"
+                                >
+                                  පන්දහස
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleNumberLabelSuffixChange(selectedLayer.id, 'ක')}
+                                  className={cn(
+                                    "px-2.5 py-0.5 rounded font-medium transition-colors",
+                                    labelSuffix === 'ක' ? "bg-emerald-600 text-white font-bold" : "text-slate-400 hover:text-white"
+                                  )}
+                                  title="Adds 'ක' at the end (e.g. 5000 → පන්දහසක)"
+                                >
+                                  පන්දහසක
+                                </button>
+                              </div>
+                            </div>
+
                             {/* Live Value Preview */}
                             <div className="text-[11px] text-slate-400 flex items-center justify-between pt-1 border-t border-emerald-900/40">
                               <span>Output on Canvas:</span>
-                              <span 
-                                className="text-white font-medium"
-                                style={{ fontFamily: `"${linkedLabel.fontFamily}", sans-serif` }}
-                              >
-                                {convertedVal}
-                              </span>
+                              <div className="text-right">
+                                <div 
+                                  className="text-white font-medium"
+                                  style={{ fontFamily: `"${linkedLabel.fontFamily}", sans-serif` }}
+                                >
+                                  {convertedVal}
+                                </div>
+                                {mode === 'fm' && unicodeLabelVal && (
+                                  <div className="text-[10px] text-slate-400 font-sans">
+                                    {unicodeLabelVal}
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           </div>
                         )}
@@ -10251,7 +10351,8 @@ export default function App() {
                   const parent = updated.find(p => p.id === l.linkedNumberId);
                   if (parent) {
                     const mode = parent.numberFontMode || l.numberFontMode || 'fm';
-                    return { ...l, text: convertNumberToSinhala(parent.text, mode) || "" };
+                    const labelSuffix = parent.numberLabelSuffix ?? l.numberLabelSuffix ?? '';
+                    return { ...l, text: convertNumberToSinhala(parent.text, mode, labelSuffix) || "" };
                   }
                 }
                 return l;

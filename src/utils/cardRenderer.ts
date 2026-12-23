@@ -32,6 +32,7 @@ export interface TextLayer {
   isNumberLabel?: boolean;
   linkedNumberId?: string;
   numberFontMode?: 'fm' | 'unicode';
+  numberLabelSuffix?: string;
   numberSuffix?: '$-' | '/-' | '$=' | '/=' | 'auto';
   sinhalaMonthFontSize?: number;
   useSinhalaMonth?: boolean;
@@ -339,7 +340,8 @@ export function resolveLayerText(
     const parentNumber = allLayers.find(l => l.id === layer.linkedNumberId);
     if (parentNumber) {
       const mode = parentNumber.numberFontMode || layer.numberFontMode || 'fm';
-      displayText = convertNumberToSinhala(parentNumber.text, mode) || layer.text || "";
+      const labelSuffix = parentNumber.numberLabelSuffix ?? layer.numberLabelSuffix ?? '';
+      displayText = convertNumberToSinhala(parentNumber.text, mode, labelSuffix) || layer.text || "";
     }
   }
 
@@ -2646,7 +2648,8 @@ export function prepareLayersForRow(baseLayers: TextLayer[], rowData: Record<str
         // If the user didn't specifically type an override for this label in rowData, auto-convert
         if (!rowData[layer.id] || rowData[layer.id].trim() === "") {
           const mode = parent.numberFontMode || layer.numberFontMode || 'fm';
-          layer.text = convertNumberToSinhala(parent.text, mode) || "";
+          const labelSuffix = parent.numberLabelSuffix ?? layer.numberLabelSuffix ?? '';
+          layer.text = convertNumberToSinhala(parent.text, mode, labelSuffix) || "";
         }
       }
     }
