@@ -22,6 +22,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/src/lib/utils";
+import { GuideScreenshot, SCREENSHOT_META } from "./UserGuideScreenshots";
 
 interface SinhalaUserGuideModalProps {
   isOpen: boolean;
@@ -346,6 +347,8 @@ const GUIDE_SECTIONS: GuideSection[] = [
     keywords: [
       "drag",
       "align",
+      "center place",
+      "center slider",
       "distribute",
       "snap",
       "zoom",
@@ -366,6 +369,11 @@ const GUIDE_SECTIONS: GuideSection[] = [
         title: "Drag & Drop සහ Arrow Keys",
         description:
           "Edit ප්‍රකාරයේදී ලේයර් එකක් මවුසයෙන් හෝ ඇඟිල්ලෙන් ඇදගෙන යා හැක. සියුම් වෙනස්කම් සඳහා Arrow Keys (← ↑ → ↓) හෝ වේගයෙන් ගෙනයාමට Shift + Arrow Keys භාවිතා කරන්න.",
+      },
+      {
+        title: "Center Alignment — Center Place Slider",
+        description:
+          "Center Alignment තෝරා ඇති විට පහළින්ම දිස්වන 'Center Place' slider එක මගින් මැද ලක්ෂ්‍යය (center anchor) වමට හෝ දකුණට සකස් කළ හැක. Auto-Fit Width (Box) සක්‍රිය නම් කොටුව තුළ ඇම්බර් පාට සලකුණක් සමඟ එය සජීවීව පෙන්වයි. 'Mid' බොත්තමෙන් නැවත 50% මැදට ගෙන යා හැක.",
       },
       {
         title: "Snap Guides (චුම්බක මාර්ගෝපදේශ)",
@@ -707,15 +715,22 @@ export const SinhalaUserGuideModal: React.FC<SinhalaUserGuideModalProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeSectionId, setActiveSectionId] = useState<string>("all");
+  const [zoomedScreenshotId, setZoomedScreenshotId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (zoomedScreenshotId) {
+          setZoomedScreenshotId(null);
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, zoomedScreenshotId]);
 
   const filteredSections = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -947,6 +962,12 @@ export const SinhalaUserGuideModal: React.FC<SinhalaUserGuideModalProps> = ({
                       </div>
                     </div>
 
+                    {/* Sample UI Screenshot */}
+                    <GuideScreenshot
+                      sectionId={section.id}
+                      onZoom={(id) => setZoomedScreenshotId(id)}
+                    />
+
                     {/* Steps */}
                     {section.steps && section.steps.length > 0 && (
                       <div className="space-y-2.5">
@@ -1112,6 +1133,37 @@ export const SinhalaUserGuideModal: React.FC<SinhalaUserGuideModalProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Zoomed Screenshot Lightbox */}
+      {zoomedScreenshotId && SCREENSHOT_META[zoomedScreenshotId] && (
+        <div
+          className="fixed inset-0 z-[240] flex items-center justify-center bg-black/85 backdrop-blur-sm p-3 sm:p-6"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoomedScreenshotId(null);
+          }}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-4 sm:p-6 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm sm:text-base font-bold text-white">
+                {SCREENSHOT_META[zoomedScreenshotId].title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setZoomedScreenshotId(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+                title="වසන්න"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <GuideScreenshot sectionId={zoomedScreenshotId} isZoomed />
+          </div>
+        </div>
+      )}
     </div>
   );
 };
